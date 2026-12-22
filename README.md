@@ -62,6 +62,17 @@ $MAGNOLIA test/sim.test.oak               # all rooms, about 40 s
 $MAGNOLIA test/sim.test.oak dodgeball     # one room
 ```
 
+## Recent engine changes
+
+- Locker Room portals are kept out of the view straight ahead of spawn.
+- The game keeps normal speed at low frame rates (down to about 4 fps).
+- Mouse movement spikes are capped, and the first movement after a pointer lock
+  change is ignored.
+- Other players and balls are smoothed between server updates.
+- Switching rooms or closing the page removes the player at once.
+- `POST /api/sync` returns a private `token`. A client must send it back with its
+  `pid` to control that player, or to leave with `leave: true`.
+
 ## Limits
 
 - Desktop keyboard and mouse only; no VR or touch controls.

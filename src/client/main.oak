@@ -53,6 +53,9 @@ app := {
 	shots: []
 	labels: []
 	portals: []
+	smooth: {}
+	token: ''
+	skipLook: false
 	generation: 0
 	menu: true
 }
@@ -90,7 +93,8 @@ fn placePortals(ctx) if ctx.id {
 			std.range(24) |> std.each(fn(i) {
 				a := ctx.yaw + i * 0.2618
 				p := Vec3(o.x + sin(a) * radius, o.y, o.z + cos(a) * radius)
-				clear? := !(spots |> std.some(fn(q) geo.flatDist(p, q) < 2.3))
+				ahead? := i < 3 | i > 21
+				clear? := !ahead? & !(spots |> std.some(fn(q) geo.flatDist(p, q) < 2.3))
 				if clear? -> if open?(p) -> spots << p
 			})
 			ring(radius + 0.8)
@@ -109,6 +113,8 @@ fn enter(ctx, online?) {
 	app.online <- online?
 	app.warp <- -1
 	app.queue <- []
+	app.smooth <- {}
+	app.token <- ''
 	app.feed <- []
 	app.shots <- []
 	app.charge <- 0
@@ -137,7 +143,19 @@ fn enter(ctx, online?) {
 	ui.show('loading', false)
 }
 
+// leave tells the server now, rather than waiting for the idle timeout
+fn leave() if app.online & app.ctx != ? & app.token != '' -> {
+	navigator.sendBeacon('api/sync', json.serialize({
+		room: app.ctx.id
+		pid: app.pid
+		token: app.token
+		leave: true
+	}))
+	app.token <- ''
+}
+
 fn loadRoom(id) if rooms.find(id) != ? -> {
+	leave()
 	app.generation <- app.generation + 1
 	generation := app.generation
 	online? := ui.byId('online').checked
@@ -182,6 +200,7 @@ fn adopt(player) if player.warp != app.warp -> {
 fn receive(data) {
 	first? := app.s = ?
 	app.pid <- data.pid
+	app.token <- data.token
 	app.s <- data.state
 	if first? -> app.seen <- math.max(0, data.state.seq - 3)
 	if player := me() {
@@ -196,6 +215,7 @@ fn synchronise() {
 	body := json.serialize({
 		room: app.ctx.id
 		pid: app.pid
+		token: app.token
 		name: name()
 		pos: app.body.pos
 		yaw: app.yaw
@@ -276,16 +296,30 @@ fn checkPortals() app.portals |> std.each(fn(portal) if app.ctx != ? &
 
 fn color(t) shapes.TeamColors.(t)
 
-fn scene(now) {
+// smooth eases a remote object towards its latest server position
+fn smooth(key, target, dt) {
+	last := app.smooth.(key)
+	next := if {
+		!app.online, last = ?, geo.flatDist(last, target) > 3 -> geo.copy(target)
+		_ -> g.Vec3Lerp(last, target, math.min(1, dt * 15))
+	}
+	app.smooth.(key) := next
+	next
+}
+
+fn scene(now, dt) {
 	out := []
 	s := app.s
 	labels := []
 	if s != ? -> {
 		kit.players(s) |> std.each(fn(p) if p.id != app.pid -> {
+			target := p.pos
+			p.pos <- smooth(p.id, target, dt)
 			shapes.avatar(out, p)
 			labels << [geo.up(p.pos, 2.05), p.name]
+			p.pos <- target
 		})
-		s.balls |> std.each(fn(b) shapes.sphere(out, b.pos, b.r, if b.kind {
+		s.balls |> std.each(fn(b, i) shapes.sphere(out, smooth('ball' + string(i), b.pos, dt), b.r, if b.kind {
 			'soccer' -> [0.95, 0.95, 0.95]
 			'paddle' -> [0.95, 0.95, 0.3]
 			'basket' -> [0.95, 0.5, 0.15]
@@ -444,9 +478,15 @@ fn hud(now) {
 	ui.byId('power').style.width <- string(int(power * 100)) + '%'
 }
 
+// slices runs step over dt in pieces the collision and rules can handle
+fn slices(left, step) if left > 0.0005 -> {
+	step(math.min(left, 0.05))
+	slices(left - 0.05, step)
+}
+
 fn frame(ms) {
 	now := ms / 1000
-	dt := math.clamp(now - app.last, 0, 0.05)
+	dt := math.clamp(now - app.last, 0, 0.25)
 	app.last <- now
 	requestAnimationFrame(frame)
 	ratio := math.min(window.devicePixelRatio, 2)
@@ -462,7 +502,7 @@ fn frame(ms) {
 			? -> ?
 			_ -> {
 				if !app.online -> adopt(player)
-				movePlayer(player, dt)
+				slices(dt, fn(step) movePlayer(player, step))
 			}
 		}
 		if app.online {
@@ -474,7 +514,7 @@ fn frame(ms) {
 				}
 			}
 			_ -> {
-				sim.update(app.ctx, app.s, dt)
+				slices(dt, fn(step) sim.update(app.ctx, app.s, step))
 				if player := me() {
 					? -> ?
 					_ -> adopt(player)
@@ -482,7 +522,7 @@ fn frame(ms) {
 			}
 		}
 		if app.s != ? -> drainEvents()
-		built := scene(seconds())
+		built := scene(seconds(), dt)
 		cam := gl.camera(eye(), app.yaw, app.pitch, w / math.max(h, 1))
 		fogScale := if app.ctx.w.terrain { ? -> 0.004, _ -> 0.006 }
 		gl.draw(renderer, cam, app.ctx.room.sky, fogScale, built.vertices)
@@ -511,9 +551,14 @@ fn capture() {
 }
 
 fn turn(dx, dy) {
-	app.yaw <- app.yaw + dx * Sensitivity
-	app.pitch <- math.clamp(app.pitch - dy * Sensitivity, -1.45, 1.45)
+	// some browsers report one huge movement as pointer lock engages
+	x := math.clamp(dx, -200, 200)
+	y := math.clamp(dy, -200, 200)
+	app.yaw <- app.yaw + x * Sensitivity
+	app.pitch <- math.clamp(app.pitch - y * Sensitivity, -1.45, 1.45)
 }
+
+document.addEventListener('pointerlockchange', fn(e) app.skipLook <- true)
 
 fn press() if app.ctx != ? -> {
 	game := app.ctx.game
@@ -553,6 +598,7 @@ window.addEventListener('keydown', fn(e) if e.target.tagName != 'INPUT' -> {
 	if !e.repeat -> onKey(code)
 })
 
+window.addEventListener('pagehide', fn(e) leave())
 window.addEventListener('keyup', fn(e) app.down.(string(e.keyCode)) := false)
 window.addEventListener('blur', fn(e) {
 	app.down <- {}
@@ -583,6 +629,7 @@ window.addEventListener('mouseup', fn(e) if e.button = 0 -> {
 })
 
 window.addEventListener('mousemove', fn(e) if {
+	app.skipLook -> app.skipLook <- false
 	locked?() -> turn(e.movementX, e.movementY)
 	app.drag > 0 -> {
 		app.drag <- app.drag + math.abs(e.movementX) + math.abs(e.movementY)

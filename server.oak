@@ -32,7 +32,7 @@ fn openRoom(id) if live.(id) {
 		ctx := sim.load(id, level)
 		s := sim.create(ctx)
 		s.useBots <- true
-		r := { ctx: ctx, s: s, last: time() }
+		r := { ctx: ctx, s: s, last: time(), tokens: {} }
 		live.(id) := r
 		r
 	}
@@ -90,12 +90,15 @@ fn validAction?(a) if type(a) {
 	_ -> false
 }
 
+fn secret() srand(16) |> std.map(fn(c) std.toHex(codepoint(c)))
+
 fn join(r, name) if len(kit.humans(r.s)) < MaxPlayers {
 	true -> {
 		counter.n <- counter.n + 1
 		id := 'p' + string(counter.n) + '-' + string(int(rand() * 1000000))
 		p := sim.addPlayer(r.ctx, r.s, id, name, false)
 		p.seen <- time()
+		r.tokens.(id) := secret()
 		kit.say(r.s, name + ' arrived')
 		p
 	}
@@ -117,27 +120,42 @@ fn sync(req) if type(req) {
 		true -> {
 			r := openRoom(req.room)
 			p := if type(req.pid) {
-				:string -> r.s.players.(req.pid)
+				:string -> if req.token != ? & r.tokens.(req.pid) = req.token {
+					true -> r.s.players.(req.pid)
+					_ -> ?
+				}
 				_ -> ?
 			}
 			if p != ? -> if p.bot -> p <- ?
-			if p = ? -> p <- join(r, cleanName(req.name))
-			if p {
-				? -> ?
-				_ -> {
-					p.seen <- time()
-					// trust the position only once the client has seen the last teleport
-					if req.warp = p.warp & vector?(req.pos) & number?(req.yaw) & number?(req.pitch) -> {
-						p.pos <- Vec3(req.pos.x, req.pos.y, req.pos.z)
-						p.yaw <- req.yaw
-						p.pitch <- req.pitch
-						kit.clampBounds(p)
+			if req.leave = true {
+				true -> {
+					if p != ? -> {
+						kit.say(r.s, p.name + ' left')
+						sim.removePlayer(r.ctx, r.s, p.id)
 					}
-					if type(req.actions) = :list ->
-						std.take(req.actions, MaxActions) |> std.each(fn(a) if validAction?(a) ->
-							sim.act(r.ctx, r.s, p.id, a))
-					advance(r)
-					'{"pid":"' + p.id + '","state":' + view(r, p.id) + '}'
+					'{}'
+				}
+				_ -> {
+					if p = ? -> p <- join(r, cleanName(req.name))
+					if p {
+						? -> ?
+						_ -> {
+							p.seen <- time()
+							// trust the position only once the client has seen the last teleport
+							if req.warp = p.warp & vector?(req.pos) & number?(req.yaw) & number?(req.pitch) -> {
+								p.pos <- Vec3(req.pos.x, req.pos.y, req.pos.z)
+								p.yaw <- req.yaw
+								p.pitch <- req.pitch
+								kit.clampBounds(p)
+							}
+							if type(req.actions) = :list ->
+								std.take(req.actions, MaxActions) |> std.each(fn(a) if validAction?(a) ->
+									sim.act(r.ctx, r.s, p.id, a))
+							advance(r)
+							'{"pid":"' + p.id + '","token":"' + r.tokens.(p.id) + '","state":' +
+								view(r, p.id) + '}'
+						}
+					}
 				}
 			}
 		}
