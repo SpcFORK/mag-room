@@ -1,0 +1,188 @@
+// assets.oak -- loads the real Unity-derived geometry and sound pack.
+//
+// assets/<room>.json holds base64-encoded, quantized static geometry
+// (int16 positions at 1/50 m, uint8 baked diffuse*lightmap colours, uint16
+// triangle indices) plus the room's Unity sky and fog settings.
+// assets/audio.json maps original AudioClip names to base64 MP3 data.
+// Both degrade gracefully if the pack is missing.
+
+std := import('std')
+str := import('str')
+json := import('json')
+ui := import('./ui')
+
+PosScale := 50.0
+
+// event cue -> original Unity AudioClip name
+Cues := {
+	throw: 'Throw01'
+	hit: 'dodgeball_PlayerHit_01'
+	bounce: 'Bounce01'
+	pickup: 'SFX_Pickup_Card1_Stereo'
+	paddle: 'pingpongballhitpaddle'
+	goal: 'Soccer_Goal01'
+	shot: 'PaintballShoot01'
+	countdown: 'DodgeballCountDownBeep'
+	start: 'DodgeballMatchStart'
+	end: 'DodgeballMatchEnd'
+	win: 'Winner'
+	whistle: 'Whistle01'
+	crew: 'CrowdCheer01'
+	click: 'UIClick01'
+	teleport: 'GenericTeleport01'
+}
+
+rooms := {}
+audioClips := ?
+animations := ?
+pending := {}
+played := {}
+
+fn decodeRoom(data) window.RecPack.decodeAsset(data, PosScale)
+
+// loadRoom asks the server for the room pack and hands decoded chunks to onLoad.
+// generation is bumped by main.oak on every room switch so stale loads are dropped.
+fn loadRoom(id, generation, onLoad) {
+	cached := rooms.(id)
+	if cached != ? -> onLoad(cached, generation)
+	if cached = ? -> with fetch('assets/' + id).then(fn(res) res.json()).then() fn(data) {
+		decoded := decodeRoom(data)
+		rooms.(id) := decoded
+		onLoad(rooms.(id), generation)
+	}
+}
+
+// ---- real Unity AudioClips -----------------------------------------------
+
+fn loadAudio() if audioClips = ? -> {
+	with fetch('assets/audio.json').then(fn(res) res.json()).then() fn(data) {
+		audioClips <- data
+	}
+}
+
+// loadMeta brings in the 63 real Unity AnimationClips and 16 AnimatorControllers
+// exported from the archived player build.
+fn loadMeta() if animations = ? -> {
+	with fetch('assets/animations.json').then(fn(res) res.json()).then() fn(data) {
+		animations <- data.clips
+	}
+}
+
+fn sampleKeys(keys, t) if keys != ? {
+	true -> {
+	n := len(keys)
+	if n = 0 -> 0.0
+	if t <= keys.0.0 -> keys.0.1
+	if t >= keys.(n - 1).0 -> keys.(n - 1).1
+	fn walk(i) if t < keys.(i + 1).0 {
+		true -> {
+			span := keys.(i + 1).0 - keys.(i).0
+			w := if span > 0 { true -> (t - keys.(i).0) / span, _ -> 0.0 }
+			keys.(i).1 + (keys.(i + 1).1 - keys.(i).1) * w
+		}
+		_ -> walk(i + 1)
+	}
+	walk(0)
+	}
+	_ -> 0.0
+}
+
+fn animCurve(name, hint, phase) if animations != ? {
+	true -> if clip := animations.(name) {
+		? -> ?
+		_ -> {
+			dur := if clip.duration > 0.001 { true -> clip.duration, _ -> 1.0 }
+			t := phase % dur
+			curve := if hint = '' { true -> clip.curves.0,
+				_ -> clip.curves |> std.find(fn(c) str.contains?(c.p, hint)) }
+			if curve != ? -> sampleKeys(curve.k, t)
+		}
+	}
+	_ -> ?
+}
+
+// pose samples real facial, hand and glow AnimationClips for avatar accents.
+fn pose(t, seed) {
+	expr := animCurve('Talking', '', t + seed * 0.37) |>
+		std.default(animCurve('Smile', '', t + seed * 0.19)) |> std.default(1.0)
+	thumb := animCurve('HandThumbsUp', 'Thumb.1', t + seed * 0.53) |> std.default(0.0)
+	glow := animCurve('GlowLoop_Anim', '', t) |> std.default(0.3)
+	e := int(expr)
+	exprNo := if e < 1 { true -> 1, _ -> if e > 7 { true -> 7, _ -> e } }
+	{ expr: exprNo, thumb: thumb, glow: glow }
+}
+
+fn clipData(name) {
+	v := if audioClips != ? { true -> audioClips.(name), _ -> ? }
+	v
+}
+
+fn decodeClip(ac, name, raw, volume, loop?) {
+	promise := ac.decodeAudioData(window.RecPack.bytes(raw).buffer)
+	promise.then(fn(buf) {
+		pending.(name) <- buf
+		if loop? -> playBuffer(ac, buf, volume, true)
+	})
+}
+
+fn playBuffer(ac, buf, volume, loop?) {
+	source := ac.createBufferSource()
+	gain := ac.createGain()
+	source.buffer <- buf
+	source.loop <- loop?
+	gain.gain.value <- volume
+	source.connect(gain)
+	gain.connect(ac.destination)
+	source.start()
+}
+
+fn play(name, volume) if ac := ui.audioContext() {
+	? -> ui.beep(name, volume)
+	_ -> if raw := clipData(name) {
+		? -> ui.beep(name, volume)
+		_ -> if pending.(name) != ? {
+			true -> playBuffer(ac, pending.(name), volume * 0.45, false)
+			_ -> if played.(name) != true -> {
+				played.(name) <- true
+				decodeClip(ac, name, raw, volume * 0.45, false)
+				ui.beep(name, volume) // immediate cue while the MP3 decodes
+			}
+		}
+	}
+}
+
+// playCue maps a simulation event to the matching original clip
+fn playCue(cue, volume) {
+	name := Cues.(cue) |> std.default(cue)
+	play(name, volume)
+}
+
+// music loops for a room, chosen from the original soundtrack
+Music := {
+	dodgeball: 'SportFunk04'
+	paddleball: 'ActivityTitle_PaddleBall'
+	charades: 'MUS_BGM_3DCharades'
+	quest: 'Quest_Soundtrack_01'
+	lockerroom: 'Music_Electar'
+	dorm: 'Music_BossaNova_02'
+}
+
+fn musicFor(room) Music.(room) |> std.default('Track - SportDub01')
+
+playingMusic := ''
+
+// startMusic loops one original soundtrack clip once audio is unlocked
+fn startMusic(room) {
+	name := musicFor(room)
+	if name != playingMusic -> if ac := ui.audioContext() {
+		? -> ?
+		_ -> if raw := clipData(name) {
+			? -> ?
+			_ -> {
+				playingMusic <- name
+				if pending.(name) != ? -> playBuffer(ac, pending.(name), 0.08, true)
+				if pending.(name) = ? -> decodeClip(ac, name, raw, 0.08, true)
+			}
+		}
+	}
+}

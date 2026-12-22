@@ -1,3 +1,6 @@
-# built by scripts/build.sh
+# built by scripts/build.sh and scripts/pack.sh
 web/app.js
+dist/
+# binary intermediates; base64 pack lives in assets/audio.json
+assets/audio/
 __pycache__/

@@ -26,9 +26,13 @@ MaxActions := 24
 live := {}
 counter := { n: 0 }
 
+// readPack reads a static resource. scripts/pack.sh swaps this single line to
+// ___packed_vfs().readFile(path) in the embedded copy for standalone binaries.
+fn readPack(path) fs.readFile(path)
+
 fn openRoom(id) if live.(id) {
 	? -> {
-		level := json.parse(fs.readFile('data/levels/' + id + '.json'))
+		level := json.parse(readPack('data/levels/' + id + '.json'))
 		ctx := sim.load(id, level)
 		s := sim.create(ctx)
 		s.useBots <- true
@@ -177,7 +181,7 @@ fn reply(end, status, kind, body) end({
 	body: body
 })
 
-fn file(end, path, kind) if body := fs.readFile(path) {
+fn file(end, path, kind) if body := readPack(path) {
 	? -> reply(end, 404, 'txt', 'not found')
 	_ -> reply(end, 200, kind, body)
 }
@@ -193,7 +197,16 @@ fn serve(req, end) {
 		req.method != 'GET' -> reply(end, 405, 'txt', 'method not allowed')
 		path = '/' -> file(end, 'web/index.html', 'html')
 		path = '/app.js' -> file(end, 'web/app.js', 'js')
+		path = '/pack.js' -> file(end, 'web/pack.js', 'js')
 		path = '/style.css' -> file(end, 'web/style.css', 'css')
+		str.startsWith?(path, '/assets/') -> {
+			leaf := std.slice(path, 8)
+			suffix := if str.endsWith?(leaf, '.json') { true -> '', _ -> '.json' }
+			if len(leaf) > 0 & len(leaf) < 64 & !(leaf |> std.some(fn(c) !(c >= 'a' & c <= 'z' | c >= 'A' & c <= 'Z' | c >= '0' & c <= '9' | c = '.' | c = '_' | c = '-'))) {
+				true -> file(end, 'assets/' + leaf + suffix, 'json')
+				_ -> reply(end, 404, 'txt', 'not found')
+			}
+		}
 		str.startsWith?(path, '/levels/') -> {
 			id := std.slice(path, 8)
 			if rooms.find(id) {
@@ -205,7 +218,13 @@ fn serve(req, end) {
 	}
 }
 
-port := args().2 |> std.default('8080')
+fn portArg(v) if type(v) {
+	:string -> if len(v) > 0 & v |> std.every(fn(c) c >= '0' & c <= '9') { true -> v, _ -> ? }
+	_ -> ?
+}
+
+// Direct interpreter runs put the port at args().2; a packed binary puts it at args().1.
+port := portArg(args().2) |> std.default(portArg(args().1)) |> std.default('8080')
 listen('0.0.0.0:' + port, fn(evt) if evt.type {
 	:error -> std.println('server error: ' + evt.error)
 	_ -> serve(evt.req, evt.end)

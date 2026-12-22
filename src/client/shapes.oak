@@ -230,15 +230,23 @@ TeamColors := [[0.8, 0.8, 0.75], [0.25, 0.5, 0.95], [0.95, 0.35, 0.3]]
 Skin := [0.95, 0.76, 0.6]
 
 // avatar: floating head, torso and hands, no legs
-fn avatar(out, p) {
+// avatar draws a player, posed with real Rec Room facial/hand animation curves
+// (Smile / Talking / HandThumbsUp) when a pose is supplied.
+fn avatar(out, p, anim?, seed?) {
 	color := TeamColors.(p.team)
 	if p.out -> color <- [0.45, 0.45, 0.45]
 	at := p.pos
+	expr := if anim? = ? { true -> 1, _ -> anim?.expr }
+	thumb := if anim? = ? { true -> 0.0, _ -> anim?.thumb }
+	// Mouth shape follows the discrete expression index of the Unity clips.
+	mouthW := if expr = 5 { true -> 0.11, _ -> if expr = 3 { true -> 0.045, _ -> 0.07 } }
+	mouthY := if expr = 3 { true -> 1.44, _ -> 1.47 }
+	headY := 1.55 + if expr = 2 { true -> 0.018, _ -> 0.0 }
 	part(out, at, p.yaw, 0, 0.95, 0, 0.24, 0.34, 0.15, color)
-	sphere(out, Vec3(at.x, at.y + 1.55, at.z), 0.23, Skin)
+	sphere(out, Vec3(at.x, at.y + headY, at.z), 0.23, Skin)
 	part(out, at, p.yaw, -0.08, 1.6, 0.21, 0.03, 0.045, 0.02, [0.1, 0.1, 0.1])
 	part(out, at, p.yaw, 0.08, 1.6, 0.21, 0.03, 0.045, 0.02, [0.1, 0.1, 0.1])
-	part(out, at, p.yaw, 0, 1.47, 0.215, 0.07, 0.012, 0.012, [0.3, 0.12, 0.1])
+	part(out, at, p.yaw, 0, mouthY, 0.215, mouthW, 0.012, 0.012, [0.3, 0.12, 0.1])
 	part(out, at, p.yaw, -0.38, 0.95, 0.12, 0.07, 0.07, 0.07, Skin)
-	part(out, at, p.yaw, 0.38, 0.95, 0.12, 0.07, 0.07, 0.07, Skin)
+	part(out, at, p.yaw, 0.38, 0.95 + thumb * 0.12, 0.12, 0.07, 0.07, 0.07, Skin)
 }

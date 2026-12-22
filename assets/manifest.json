@@ -1,0 +1,231 @@
+{
+ "rooms": {
+  "charades": {
+   "level": "level8",
+   "sky": [
+    0.2211,
+    0.1861,
+    0.0943
+   ],
+   "fog": [
+    1.0,
+    0.8673,
+    0.678
+   ],
+   "tris": 6110,
+   "verts": 8608,
+   "file": "charades.json"
+  },
+  "discgolf": {
+   "level": "level17",
+   "sky": [
+    0.1098,
+    0.2502,
+    0.4539
+   ],
+   "fog": [
+    0.922,
+    0.9097,
+    0.4748
+   ],
+   "tris": 26000,
+   "verts": 32526,
+   "file": "discgolf.json"
+  },
+  "discmini": {
+   "level": "level18",
+   "sky": [
+    0.1098,
+    0.2502,
+    0.4539
+   ],
+   "fog": [
+    0.922,
+    0.9097,
+    0.4748
+   ],
+   "tris": 25330,
+   "verts": 34182,
+   "file": "discmini.json"
+  },
+  "dodgeball": {
+   "level": "level4",
+   "sky": [
+    0.4315,
+    0.3652,
+    0.3143
+   ],
+   "fog": [
+    1.0,
+    0.8638,
+    0.615
+   ],
+   "tris": 24990,
+   "verts": 37065,
+   "file": "dodgeball.json"
+  },
+  "dorm": {
+   "level": "level10",
+   "sky": [
+    0.4624,
+    0.3972,
+    0.4148
+   ],
+   "fog": [
+    1.0,
+    0.768,
+    0.3529
+   ],
+   "tris": 42,
+   "verts": 82,
+   "file": "dorm.json"
+  },
+  "eventroom": {
+   "level": "level15",
+   "sky": [
+    0.1614,
+    0.083,
+    0.0682
+   ],
+   "fog": [
+    1.0,
+    0.4235,
+    0.2706
+   ],
+   "tris": 26000,
+   "verts": 28652,
+   "file": "eventroom.json"
+  },
+  "homestead": {
+   "level": "level12",
+   "sky": [
+    0.9193,
+    0.9024,
+    0.732
+   ],
+   "fog": [
+    0.7353,
+    0.7974,
+    0.856
+   ],
+   "tris": 26000,
+   "verts": 45742,
+   "file": "homestead.json"
+  },
+  "karts": {
+   "level": "level13",
+   "sky": [
+    0.7095,
+    0.7375,
+    0.6107
+   ],
+   "fog": [
+    0.3936,
+    0.4947,
+    0.5147
+   ],
+   "tris": 26000,
+   "verts": 41367,
+   "file": "karts.json"
+  },
+  "lockerroom": {
+   "level": "level7",
+   "sky": [
+    0.1875,
+    0.1525,
+    0.0607
+   ],
+   "fog": [
+    1.0,
+    0.8751,
+    0.3529
+   ],
+   "tris": 26000,
+   "verts": 38801,
+   "file": "lockerroom.json"
+  },
+  "paddleball": {
+   "level": "level5",
+   "sky": [
+    0.4315,
+    0.3652,
+    0.3143
+   ],
+   "fog": [
+    1.0,
+    0.9598,
+    0.659
+   ],
+   "tris": 25826,
+   "verts": 39471,
+   "file": "paddleball.json"
+  },
+  "quarry": {
+   "level": "level14",
+   "sky": [
+    0.7703,
+    1.0,
+    0.8706
+   ],
+   "fog": [
+    0.9765,
+    0.5821,
+    0.3515
+   ],
+   "tris": 26000,
+   "verts": 41580,
+   "file": "quarry.json"
+  },
+  "quest": {
+   "level": "level16",
+   "sky": [
+    0.1875,
+    0.1525,
+    0.0607
+   ],
+   "fog": [
+    1.0,
+    0.8751,
+    0.3529
+   ],
+   "tris": 26000,
+   "verts": 42740,
+   "file": "quest.json"
+  },
+  "river": {
+   "level": "level9",
+   "sky": [
+    0.7095,
+    0.7375,
+    0.6107
+   ],
+   "fog": [
+    0.9843,
+    0.9754,
+    0.6615
+   ],
+   "tris": 26000,
+   "verts": 37348,
+   "file": "river.json"
+  },
+  "soccer": {
+   "level": "level11",
+   "sky": [
+    0.3609,
+    0.4289,
+    0.4148
+   ],
+   "fog": [
+    1.0,
+    0.9913,
+    0.615
+   ],
+   "tris": 25469,
+   "verts": 42289,
+   "file": "soccer.json"
+  }
+ },
+ "source": "Rec Room Unity 2017.4.40f1 data.unity3d",
+ "posScale": 50.0,
+ "audio": "audio.json"
+}

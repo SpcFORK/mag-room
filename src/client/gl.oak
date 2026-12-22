@@ -1,5 +1,6 @@
-// gl.oak -- the WebGL renderer: one shader, a static buffer for the room and a
-// dynamic buffer refilled every frame. Matrices come from gui-3dmath.
+// gl.oak -- the WebGL renderer: one textured/lightmapped shader, static buffers
+// for the real Unity room geometry and a dynamic buffer refilled every frame.
+// Matrices come from gui-3dmath.
 
 std := import('std')
 g := import('gui-3dmath')
@@ -8,27 +9,43 @@ geo := import('../geo')
 Near := 0.08
 Far := 450
 Fov := 75
+Stride := 56 // 14 floats * 4 bytes
 
 VertexShader := '
 attribute vec3 position;
 attribute vec3 color;
+attribute vec2 uv0;
+attribute vec4 rect;
+attribute vec2 uv1;
 uniform mat4 matrix;
 uniform float fogScale;
 varying vec3 tint;
+varying vec2 auv;
+varying vec2 luv;
 varying float fog;
 void main() {
 	gl_Position = matrix * vec4(position, 1.0);
 	tint = color;
+	auv = rect.xy + fract(uv0) * rect.zw;
+	luv = uv1;
 	fog = clamp(gl_Position.w * fogScale, 0.0, 0.85);
 }'
 
 FragmentShader := '
 precision mediump float;
-uniform vec3 sky;
+uniform sampler2D diffuseTex;
+uniform sampler2D lightmapTex;
+uniform int ablate;
+uniform vec3 fogColor;
 varying vec3 tint;
+varying vec2 auv;
+varying vec2 luv;
 varying float fog;
 void main() {
-	gl_FragColor = vec4(mix(tint, sky, fog * fog), 1.0);
+	vec3 d = (ablate == 2 || ablate == 3) ? tint : texture2D(diffuseTex, auv).rgb * tint;
+	vec3 l = (ablate == 1 || ablate == 3) ? vec3(1.0) : texture2D(lightmapTex, luv).rgb;
+	vec3 c = min(vec3(1.0), 0.06 + d * l * 1.35);
+	gl_FragColor = vec4(mix(c, fogColor, fog * fog), 1.0);
 }'
 
 fn compile(gl, kind, source) {
@@ -49,21 +66,36 @@ fn init(canvas) if gl := canvas.getContext('webgl', { antialias: true }) {
 		gl.attachShader(program, compile(gl, gl.FRAGMENT_SHADER, FragmentShader))
 		gl.linkProgram(program)
 		gl.useProgram(program)
+		white := window.RecPack.makeWhiteTexture(gl)
 		r := {
 			gl: gl
 			canvas: canvas
 			position: gl.getAttribLocation(program, 'position')
 			color: gl.getAttribLocation(program, 'color')
+			uv0: gl.getAttribLocation(program, 'uv0')
+			rect: gl.getAttribLocation(program, 'rect')
+			uv1: gl.getAttribLocation(program, 'uv1')
 			matrix: gl.getUniformLocation(program, 'matrix')
-			sky: gl.getUniformLocation(program, 'sky')
+			diffuseTex: gl.getUniformLocation(program, 'diffuseTex')
+			lightmapTex: gl.getUniformLocation(program, 'lightmapTex')
+			ablate: gl.getUniformLocation(program, 'ablate')
+			fogColor: gl.getUniformLocation(program, 'fogColor')
 			fogScale: gl.getUniformLocation(program, 'fogScale')
-			scene: gl.createBuffer()
-			sceneCount: 0
+			white: white
+			atlas: white
+			lightmap: white
+			scenes: []
 			moving: gl.createBuffer()
 		}
 		gl.enable(gl.DEPTH_TEST)
 		gl.enableVertexAttribArray(r.position)
 		gl.enableVertexAttribArray(r.color)
+		gl.enableVertexAttribArray(r.uv0)
+		gl.enableVertexAttribArray(r.rect)
+		gl.enableVertexAttribArray(r.uv1)
+	gl.uniform1i(r.diffuseTex, 0)
+	gl.uniform1i(r.lightmapTex, 1)
+	gl.uniform1i(r.ablate, window.RecPack.ablation())
 		r
 	}
 }
@@ -74,15 +106,32 @@ fn upload(r, buffer, data, usage) {
 	gl.bufferData(gl.ARRAY_BUFFER, Float32Array.from(data), usage)
 }
 
-fn setScene(r, data) {
-	upload(r, r.scene, data, r.gl.STATIC_DRAW)
-	r.sceneCount <- int(len(data) / 6)
+fn setScene(r, data) setSceneChunks(r, [data])
+
+// setSceneChunks uploads a list of 14-float-per-vertex textured static chunks
+fn setSceneChunks(r, chunks) {
+	buffers := []
+	chunks |> std.each(fn(chunk) {
+		buf := r.gl.createBuffer()
+		upload(r, buf, chunk, r.gl.STATIC_DRAW)
+		buffers << { buffer: buf, count: int(len(chunk) / 14) }
+	})
+	r.scenes <- buffers
+}
+
+// setRoomTextures swaps in the room's real Unity diffuse and lightmap atlases
+fn setRoomTextures(r, atlas, lightmap) {
+	window.RecPack.loadTexture(r.gl, atlas).then(fn(t) if t != ? -> r.atlas <- t)
+	window.RecPack.loadTexture(r.gl, lightmap).then(fn(t) if t != ? -> r.lightmap <- t)
 }
 
 fn bindAttributes(r) {
 	gl := r.gl
-	gl.vertexAttribPointer(r.position, 3, gl.FLOAT, false, 24, 0)
-	gl.vertexAttribPointer(r.color, 3, gl.FLOAT, false, 24, 12)
+	gl.vertexAttribPointer(r.position, 3, gl.FLOAT, false, Stride, 0)
+	gl.vertexAttribPointer(r.color, 3, gl.FLOAT, false, Stride, 12)
+	gl.vertexAttribPointer(r.uv0, 2, gl.FLOAT, false, Stride, 24)
+	gl.vertexAttribPointer(r.rect, 4, gl.FLOAT, false, Stride, 32)
+	gl.vertexAttribPointer(r.uv1, 2, gl.FLOAT, false, Stride, 48)
 }
 
 // camera returns the basis and view-projection matrix for an eye position
@@ -119,7 +168,7 @@ fn project(cam, p) if g.Vec3Dot(g.Vec3Sub(p, cam.eye), cam.forward) > 0.2 {
 	_ -> ?
 }
 
-fn draw(r, cam, sky, fogScale, moving) {
+fn draw(r, cam, sky, fog, fogScale, moving) {
 	gl := r.gl
 	canvas := r.canvas
 	gl.viewport(0, 0, canvas.width, canvas.height)
@@ -135,12 +184,18 @@ fn draw(r, cam, sky, fogScale, moving) {
 		m.3, m.7, m.11, m.15
 	]
 	gl.uniformMatrix4fv(r.matrix, false, Float32Array.from(columns))
-	gl.uniform3f(r.sky, sky.0, sky.1, sky.2)
+	gl.uniform3f(r.fogColor, fog.0, fog.1, fog.2)
 	gl.uniform1f(r.fogScale, fogScale)
-	gl.bindBuffer(gl.ARRAY_BUFFER, r.scene)
-	bindAttributes(r)
-	gl.drawArrays(gl.TRIANGLES, 0, r.sceneCount)
-	upload(r, r.moving, moving, gl.STREAM_DRAW)
+	gl.activeTexture(gl.TEXTURE0)
+	gl.bindTexture(gl.TEXTURE_2D, r.atlas)
+	gl.activeTexture(gl.TEXTURE1)
+	gl.bindTexture(gl.TEXTURE_2D, r.lightmap)
+	r.scenes |> std.each(fn(entry) {
+		gl.bindBuffer(gl.ARRAY_BUFFER, entry.buffer)
+		bindAttributes(r)
+		gl.drawArrays(gl.TRIANGLES, 0, entry.count)
+	})
+	upload(r, r.moving, window.RecPack.expandDynamic(moving), gl.STREAM_DRAW)
 	bindAttributes(r)
 	gl.drawArrays(gl.TRIANGLES, 0, int(len(moving) / 6))
 }

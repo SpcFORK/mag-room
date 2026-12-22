@@ -16,6 +16,7 @@ rooms := import('../rooms')
 gl := import('./gl')
 shapes := import('./shapes')
 ui := import('./ui')
+assets := import('./assets')
 
 Vec3 := g.Vec3
 
@@ -59,6 +60,9 @@ app := {
 	generation: 0
 	loading: false
 	menu: true
+	sky: [0.2, 0.25, 0.32]
+	fog: [1.0, 0.86, 0.62]
+	phase: 0
 }
 
 fn seconds() performance.now() / 1000
@@ -126,7 +130,17 @@ fn enter(ctx, online?) {
 	app.yaw <- ctx.yaw
 	app.pitch <- 0
 	app.portals <- placePortals(ctx)
-	gl.setScene(renderer, shapes.room(ctx))
+	app.sky <- ctx.room.sky
+	app.fog <- [0.9, 0.78, 0.62]
+	app.phase <- 0
+	gl.setSceneChunks(renderer, [window.RecPack.expandDynamic(shapes.room(ctx))])
+	generation := app.generation
+	assets.loadRoom(ctx.id, generation, fn(pack, gen) if gen = app.generation -> {
+		app.sky <- pack.sky
+		app.fog <- pack.fog
+		gl.setSceneChunks(renderer, pack.chunks)
+		gl.setRoomTextures(renderer, pack.atlas, pack.lightmap)
+	})
 	if online? {
 		true -> {
 			app.pid <- ''
@@ -181,14 +195,21 @@ fn say(line) {
 
 fn drainEvents() {
 	s := app.s
+	if s.phase != app.phase -> {
+		was := app.phase
+		app.phase <- s.phase
+		if s.phase = kit.Starting -> assets.playCue('countdown', 0.08)
+		if s.phase = kit.Running & was != kit.Running -> assets.playCue('start', 0.12)
+		if s.phase = kit.Results & was = kit.Running -> assets.playCue('end', 0.12)
+	}
 	s.events |> std.each(fn(e) if e.n > app.seen -> {
 		app.seen <- e.n
 		if e.type {
 			'msg' -> say(e.text)
-			'sound' -> ui.beep(e.name, 0.08)
+			'sound' -> assets.playCue(e.name, 0.08)
 			'shot' -> {
 				app.shots << { a: e.a, b: e.b, team: e.team, until: seconds() + 0.09 }
-				ui.beep('shot', if e.by { app.pid -> 0.08, _ -> 0.025 })
+				assets.playCue('shot', if e.by { app.pid -> 0.08, _ -> 0.025 })
 			}
 		}
 	})
@@ -319,7 +340,8 @@ fn scene(now, dt) {
 		kit.players(s) |> std.each(fn(p) if p.id != app.pid -> {
 			target := p.pos
 			p.pos <- smooth(p.id, target, dt)
-			shapes.avatar(out, p)
+			seed := len(p.id) + codepoint(p.id.0)
+			shapes.avatar(out, p, assets.pose(now, seed))
 			labels << [geo.up(p.pos, 2.05), p.name]
 			p.pos <- target
 		})
@@ -529,7 +551,7 @@ fn frame(ms) {
 		built := scene(seconds(), dt)
 		cam := gl.camera(eye(), app.yaw, app.pitch, w / math.max(h, 1))
 		fogScale := if app.ctx.w.terrain { ? -> 0.004, _ -> 0.006 }
-		gl.draw(renderer, cam, app.ctx.room.sky, fogScale, built.vertices)
+		gl.draw(renderer, cam, app.sky, app.fog, fogScale, built.vertices)
 		drawLabels(cam, built.labels)
 		hud(seconds())
 		checkPortals()
@@ -551,6 +573,7 @@ fn openMenu(open?) {
 
 fn capture() {
 	ui.unlockAudio()
+	if app.ctx != ? -> assets.startMusic(app.ctx.id)
 	if !locked?() & canvas.requestPointerLock != ? -> canvas.requestPointerLock()
 }
 
@@ -673,6 +696,8 @@ ui.button(ui.byId('resume'), 'Back to the game', fn() {
 if renderer {
 	? -> ui.text('loading', 'This browser has no WebGL, which the game needs.')
 	_ -> {
+		assets.loadAudio()
+		assets.loadMeta()
 		start := std.slice(string(location.hash), 1)
 		loadRoom(if rooms.find(start) { ? -> 'lockerroom', _ -> start })
 		requestAnimationFrame(frame)

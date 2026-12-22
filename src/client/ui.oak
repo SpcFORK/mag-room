@@ -46,6 +46,8 @@ Tones := {
 fn unlockAudio() if sound.context = ? & window.AudioContext != ? ->
 	sound.context <- Reflect.construct(window.AudioContext, [])
 
+fn audioContext() sound.context
+
 fn beep(name, volume) if ac := sound.context {
 	? -> ?
 	_ -> if tone := Tones.(name) {

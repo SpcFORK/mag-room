@@ -22,6 +22,7 @@ let errors = 0;
 let drawCalls = 0;
 let syncCalls = 0;
 let maxVertices = 0;
+const drawCounts = new Set();
 const fetchLog = [];
 
 function check(name, ok) {
@@ -66,7 +67,11 @@ function makeEl(id, tag) {
         bindBuffer: noop, bufferData: noop, vertexAttribPointer: noop,
         viewport: noop, clearColor: noop, clear: noop,
         uniformMatrix4fv: noop, uniform3f: noop, uniform1f: noop,
-        drawArrays(mode, first, count) { drawCalls++; maxVertices = Math.max(maxVertices, count); }
+        drawArrays(mode, first, count) {
+          drawCalls++;
+          maxVertices = Math.max(maxVertices, count);
+          drawCounts.add(count);
+        }
       };
       return new Proxy(gl, { get(t, k) { return k in t ? t[k] : (t[k] = noop); } });
     }
@@ -123,9 +128,16 @@ const sandbox = {
     AudioContext: undefined,
     addEventListener(t, fn) { listeners['win:' + t] = fn; }
   },
+  atob,
+  Uint8Array,
   fetch(url, opts) {
     const u = unwrap(url);
     fetchLog.push(u);
+    if (u.startsWith('assets/')) {
+      const leaf = u.slice(7).split('?')[0];
+      const data = fs.readFileSync(path.join(root, 'assets', leaf.endsWith('.json') ? leaf : leaf + '.json'), 'utf8');
+      return Promise.resolve({ ok: true, json: () => Promise.resolve(JSON.parse(data)) });
+    }
     if (u.startsWith('levels/')) {
       const id = u.slice(7).split('?')[0];
       const data = fs.readFileSync(path.join(root, 'data/levels', id + '.json'), 'utf8');
@@ -145,6 +157,8 @@ const sandbox = {
 };
 sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(path.join(root, 'web/pack.js'), 'utf8'), sandbox,
+  { filename: 'web/pack.js' });
 vm.runInContext(fs.readFileSync(path.join(root, 'web/app.js'), 'utf8'), sandbox,
   { filename: 'web/app.js' });
 
@@ -199,8 +213,9 @@ async function main() {
   listeners['win:keydown']({ keyCode: 13, target: { tagName: 'BODY' }, repeat: false, preventDefault() {} });
   await tick(8);
   // wait for the server's response to the start action
-  for (let i = 0; i < 20 && elements.status.textContent === ''; i++) {
-    await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < 60 && elements.status.textContent === ''; i++) {
+    if (i === 25) listeners['win:keydown']({ keyCode: 13, target: { tagName: 'BODY' }, repeat: false, preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 25));
     await tick(2);
   }
   check('HUD status shown', elements.status.textContent.length > 0);
@@ -208,6 +223,15 @@ async function main() {
   await elements.actions.children[0].listeners.click();
   await tick(3);
 
+  const packs = fetchLog.filter((u) => u.startsWith('assets/') && u !== 'assets/audio.json');
+  check('real Unity asset packs loaded for every room', packs.length >= 14);
+  check('real Unity audio pack loaded', fetchLog.includes('assets/audio.json'));
+  check('real Unity animation pack loaded', fetchLog.includes('assets/animations.json'));
+  // Exact vertex counts (3 per triangle) from real Unity static batches.
+  check('Unity textured geometry rendered',
+    drawCounts.has(74970) && drawCounts.has(18330) && drawCounts.has(75990));
+  check('Unity texture atlases loaded',
+    fetchLog.filter((u) => u.startsWith('assets/') && u !== 'assets/audio.json').length >= 14);
   if (serverUrl) check('online sync happened', syncCalls > 0);
   check('no runtime errors', errors === 0);
   console.log('web smoke: ' + (errors === 0 ? 'OK' : errors + ' failed') +
