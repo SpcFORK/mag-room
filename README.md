@@ -1,5 +1,19 @@
 # mag-room
 
+## Missing work
+
+- No meshes, textures, lightmaps or audio from the source build. Rooms are drawn
+  from collision shapes with simple baked shading.
+- No avatar animation.
+- No VR or touch controls.
+- Trees have trunks only.
+- The Kart Track has no karts.
+- Ball and star spawn positions are not exported from the source build.
+- The two template scenes in the source build are not ported.
+- Online play uses HTTP polling, and the server trusts client movement.
+- Browser tests are not in the repository; browser checks so far were headless.
+- Frame rate on large outdoor maps has not been optimised or measured on a GPU.
+
 The 2017 Rec Room activities, ported to [Magnolia](https://github.com/SpcFORK/magnolia).
 This is a fan recreation, not affiliated with Rec Room Inc. / Against Gravity.
 
@@ -72,11 +86,3 @@ $MAGNOLIA test/sim.test.oak dodgeball     # one room
 - Switching rooms or closing the page removes the player at once.
 - `POST /api/sync` returns a private `token`. A client must send it back with its
   `pid` to control that player, or to leave with `leave: true`.
-
-## Limits
-
-- Desktop keyboard and mouse only; no VR or touch controls.
-- Online play uses HTTP polling, and the server trusts client movement.
-- Rooms are built from collision shapes, so they look plainer than the originals
-  (for example, trees are bare trunks).
-- The Kart Track is a walkable prototype with no karts.
