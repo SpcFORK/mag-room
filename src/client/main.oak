@@ -57,6 +57,7 @@ app := {
 	token: ''
 	skipLook: false
 	generation: 0
+	loading: false
 	menu: true
 }
 
@@ -67,7 +68,8 @@ fn me() if s := app.s {
 	_ -> s.players.(app.pid)
 }
 
-fn send(action) if app.ctx != ? & me() != ? -> if app.online {
+// online actions can be queued before the first state arrives
+fn send(action) if app.ctx != ? & (app.online | me() != ?) -> if app.online {
 	true -> app.queue << action
 	_ -> sim.act(app.ctx, app.s, app.pid, action)
 }
@@ -141,6 +143,7 @@ fn enter(ctx, online?) {
 	ui.text('title', ctx.room.title)
 	ui.text('hint', ctx.game.help)
 	ui.show('loading', false)
+	app.loading <- false
 }
 
 // leave tells the server now, rather than waiting for the idle timeout
@@ -154,8 +157,9 @@ fn leave() if app.online & app.ctx != ? & app.token != '' -> {
 	app.token <- ''
 }
 
-fn loadRoom(id) if rooms.find(id) != ? -> {
+fn loadRoom(id) if rooms.find(id) != ? & !app.loading -> {
 	leave()
+	app.loading <- true
 	app.generation <- app.generation + 1
 	generation := app.generation
 	online? := ui.byId('online').checked
@@ -289,8 +293,8 @@ fn holding(now) {
 	}
 }
 
-fn checkPortals() app.portals |> std.each(fn(portal) if app.ctx != ? &
-	geo.flatDist(app.body.pos, portal.pos) < 0.7 -> loadRoom(portal.room.id))
+fn checkPortals() if app.ctx != ? & !app.loading -> app.portals |> std.each(
+	fn(portal) if geo.flatDist(app.body.pos, portal.pos) < 0.7 -> loadRoom(portal.room.id))
 
 // ---- drawing -------------------------------------------------------------
 
