@@ -24,6 +24,7 @@ import base64
 import json
 import math
 import re
+import statistics
 import struct
 import sys
 from collections import Counter, defaultdict
@@ -403,6 +404,17 @@ def collect_room_geometry(bundle, tex, materials, scenes_dir, room, level, max_t
     subs, mesh_sub_counts = submesh_renderers(bundle, scene, level, by_lmo)
 
     combined = sorted(mesh_sub_counts.items(), key=lambda x: -bundle.mesh_info[x[0]]["tris"])
+    # Unity's static-batch combined mesh is in world space; decide from the
+    # scene's own renderer positions whether its Z axis needs mirroring to
+    # match the exported level colliders (props already use world matrices).
+    scene_z = statistics.median(world[i]["p"][2] for i, o in enumerate(objs)
+                                if o.get("meshrenderer"))
+    raw_z = []
+    for mkey, _ in combined[:1]:
+        raw_z.extend(v[2] for v in decode_mesh(bundle.meshes[mkey]).m_Vertices)
+    mid_z = (min(raw_z) + max(raw_z)) / 2 if raw_z else 0.0
+    mirror_z = abs(-mid_z - scene_z) + 2.0 < abs(mid_z - scene_z)
+
     verts = []       # (p, tint, u, v, tex, lm_u, lm_v, lm_idx)
     indices = []
     used_tris = 0
@@ -500,7 +512,8 @@ def collect_room_geometry(bundle, tex, materials, scenes_dir, room, level, max_t
                 uv = uv0[vi] if uv0 and vi < len(uv0) else (0.0, 0.0)
                 luv = uv1[vi] if uv1 and vi < len(uv1) else (0.0, 0.0)
                 lm_u, lm_v = lm_fn(luv)
-                add_vertex(p, tint,
+                wp = [p[0], p[1], -p[2] if mirror_z else p[2]]
+                add_vertex(wp, tint,
                            uv[0] * sx + ox, uv[1] * sy + oy,
                            tname, lm_u, lm_v, lm_idx)
             for t in range(n):
@@ -589,7 +602,7 @@ def pack_geometry(verts, indices, rects, lm_rects):
         rect_slot = {}
         for vi in range(off, end):
             p, tint, u, v, tname, lm_u, lm_v, lm_idx = verts[vi]
-            for val in (p[0], p[1], -p[2]):
+            for val in (p[0], p[1], p[2]):
                 q = int(round(max(-600.0, min(600.0, val)) * POS_SCALE))
                 pbuf.extend(struct.pack("<h", q))
             for val in tint:
