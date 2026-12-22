@@ -1,0 +1,146 @@
+// gl.oak -- the WebGL renderer: one shader, a static buffer for the room and a
+// dynamic buffer refilled every frame. Matrices come from gui-3dmath.
+
+std := import('std')
+g := import('gui-3dmath')
+geo := import('../geo')
+
+Near := 0.08
+Far := 450
+Fov := 75
+
+VertexShader := '
+attribute vec3 position;
+attribute vec3 color;
+uniform mat4 matrix;
+uniform float fogScale;
+varying vec3 tint;
+varying float fog;
+void main() {
+	gl_Position = matrix * vec4(position, 1.0);
+	tint = color;
+	fog = clamp(gl_Position.w * fogScale, 0.0, 0.85);
+}'
+
+FragmentShader := '
+precision mediump float;
+uniform vec3 sky;
+varying vec3 tint;
+varying float fog;
+void main() {
+	gl_FragColor = vec4(mix(tint, sky, fog * fog), 1.0);
+}'
+
+fn compile(gl, kind, source) {
+	shader := gl.createShader(kind)
+	gl.shaderSource(shader, source)
+	gl.compileShader(shader)
+	if !gl.getShaderParameter(shader, gl.COMPILE_STATUS) ->
+		console.error(gl.getShaderInfoLog(shader))
+	shader
+}
+
+// init returns a renderer for a canvas, or ? without WebGL
+fn init(canvas) if gl := canvas.getContext('webgl', { antialias: true }) {
+	? -> ?
+	_ -> {
+		program := gl.createProgram()
+		gl.attachShader(program, compile(gl, gl.VERTEX_SHADER, VertexShader))
+		gl.attachShader(program, compile(gl, gl.FRAGMENT_SHADER, FragmentShader))
+		gl.linkProgram(program)
+		gl.useProgram(program)
+		r := {
+			gl: gl
+			canvas: canvas
+			position: gl.getAttribLocation(program, 'position')
+			color: gl.getAttribLocation(program, 'color')
+			matrix: gl.getUniformLocation(program, 'matrix')
+			sky: gl.getUniformLocation(program, 'sky')
+			fogScale: gl.getUniformLocation(program, 'fogScale')
+			scene: gl.createBuffer()
+			sceneCount: 0
+			moving: gl.createBuffer()
+		}
+		gl.enable(gl.DEPTH_TEST)
+		gl.enableVertexAttribArray(r.position)
+		gl.enableVertexAttribArray(r.color)
+		r
+	}
+}
+
+fn upload(r, buffer, data, usage) {
+	gl := r.gl
+	gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+	gl.bufferData(gl.ARRAY_BUFFER, Float32Array.from(data), usage)
+}
+
+fn setScene(r, data) {
+	upload(r, r.scene, data, r.gl.STATIC_DRAW)
+	r.sceneCount <- int(len(data) / 6)
+}
+
+fn bindAttributes(r) {
+	gl := r.gl
+	gl.vertexAttribPointer(r.position, 3, gl.FLOAT, false, 24, 0)
+	gl.vertexAttribPointer(r.color, 3, gl.FLOAT, false, 24, 12)
+}
+
+// camera returns the basis and view-projection matrix for an eye position
+fn camera(eye, yaw, pitch, aspect) {
+	forward := geo.forward(yaw, pitch)
+	right := g.Vec3(cos(yaw), 0, -sin(yaw))
+	up := g.Vec3Cross(forward, right)
+	f := 1 / tan(g.degToRad(Fov) / 2)
+	projection := [
+		f / aspect, 0, 0, 0
+		0, f, 0, 0
+		0, 0, (Far + Near) / (Near - Far), 2 * Far * Near / (Near - Far)
+		0, 0, -1, 0
+	]
+	view := [
+		right.x, right.y, right.z, -g.Vec3Dot(right, eye)
+		up.x, up.y, up.z, -g.Vec3Dot(up, eye)
+		-forward.x, -forward.y, -forward.z, g.Vec3Dot(forward, eye)
+		0, 0, 0, 1
+	]
+	{
+		eye: eye
+		forward: forward
+		matrix: g.Mat4Multiply(projection, view)
+	}
+}
+
+// project maps a world point to canvas fractions [x, y], or ? behind the eye
+fn project(cam, p) if g.Vec3Dot(g.Vec3Sub(p, cam.eye), cam.forward) > 0.2 {
+	true -> {
+		q := g.Mat4TransformPoint(cam.matrix, p)
+		[(q.x + 1) / 2, (1 - q.y) / 2]
+	}
+	_ -> ?
+}
+
+fn draw(r, cam, sky, fogScale, moving) {
+	gl := r.gl
+	canvas := r.canvas
+	gl.viewport(0, 0, canvas.width, canvas.height)
+	gl.clearColor(sky.0, sky.1, sky.2, 1)
+	gl.clear(gl.COLOR_BUFFER_BIT)
+	gl.clear(gl.DEPTH_BUFFER_BIT)
+	m := cam.matrix
+	// WebGL wants column-major order
+	columns := [
+		m.0, m.4, m.8, m.12
+		m.1, m.5, m.9, m.13
+		m.2, m.6, m.10, m.14
+		m.3, m.7, m.11, m.15
+	]
+	gl.uniformMatrix4fv(r.matrix, false, Float32Array.from(columns))
+	gl.uniform3f(r.sky, sky.0, sky.1, sky.2)
+	gl.uniform1f(r.fogScale, fogScale)
+	gl.bindBuffer(gl.ARRAY_BUFFER, r.scene)
+	bindAttributes(r)
+	gl.drawArrays(gl.TRIANGLES, 0, r.sceneCount)
+	upload(r, r.moving, moving, gl.STREAM_DRAW)
+	bindAttributes(r)
+	gl.drawArrays(gl.TRIANGLES, 0, int(len(moving) / 6))
+}

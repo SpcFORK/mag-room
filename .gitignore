@@ -1,0 +1,3 @@
+# built by scripts/build.sh
+web/app.js
+__pycache__/

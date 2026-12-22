@@ -1,0 +1,207 @@
+// Paintball (PaintballCTF.cs): Capture the Flag (3 captures) or Team Battle
+// (15 splats), 9 minute clock, 3 s respawn, hitscan range 60 with a 0.25 s
+// cooldown. Touch the enemy flag to carry it, your own base to capture; a
+// splatted carrier drops it, it returns after 20 s or when its team touches it.
+
+std := import('std')
+math := import('math')
+random := import('random')
+g := import('gui-3dmath')
+geo := import('../geo')
+kit := import('../kit')
+world := import('../world')
+
+Vec3 := g.Vec3
+
+Range := 60
+Cooldown := 0.25
+RespawnSeconds := 3
+MatchSeconds := 540
+ReturnSeconds := 20
+Captures := 3
+Splats := 15
+
+fn flags(ctx) [1, 2] |> std.map(fn(t) {
+	home := kit.spot(ctx, 'flag' + string(t), 0)
+	{ team: t, home: home, pos: geo.copy(home), carrier: '', away: false, timer: 0 }
+})
+
+fn setup(ctx, s) {
+	s.data.flags <- flags(ctx)
+	s.data.left <- MatchSeconds
+}
+
+fn start(ctx, s) {
+	s.data.flags <- flags(ctx)
+	s.data.left <- MatchSeconds
+	kit.players(s) |> std.each(fn(p) {
+		p.out <- false
+		p.carry <- 0
+	})
+	kit.spawnTeams(ctx, s)
+}
+
+fn returnFlag(f) {
+	f.pos <- geo.copy(f.home)
+	f.carrier <- ''
+	f.away <- false
+}
+
+fn dropFlag(s, p) if p.carry != 0 -> {
+	f := s.data.flags.(p.carry - 1)
+	f.carrier <- ''
+	f.pos <- geo.copy(p.pos)
+	f.timer <- ReturnSeconds
+	p.carry <- 0
+	kit.say(s, 'Flag dropped!')
+}
+
+fn splat(ctx, s, shooter, victim) {
+	dropFlag(s, victim)
+	victim.out <- true
+	victim.respawn <- RespawnSeconds
+	kit.say(s, shooter.name + ' splatted ' + victim.name)
+	if s.mode = 1 -> {
+		kit.addScore(s, shooter.team, 1)
+		if s.score.(shooter.team) >= Splats -> kit.finish(s, kit.winner(s))
+	}
+}
+
+fn flagStep(ctx, s, f, dt) {
+	if f.carrier != '' {
+		true -> if p := s.players.(f.carrier) {
+			? -> returnFlag(f)
+			_ -> {
+				f.pos <- geo.up(p.pos, 0.6)
+				mine := s.data.flags.(p.team - 1)
+				if !mine.away & geo.flatDist(p.pos, mine.home) < 2 -> {
+					kit.addScore(s, p.team, 1)
+					p.carry <- 0
+					returnFlag(f)
+					kit.emit(s, { type: 'sound', name: 'goal' })
+					kit.say(s, p.name + ' captured the flag')
+					if s.score.(p.team) >= Captures -> kit.finish(s, kit.winner(s))
+				}
+			}
+		}
+		_ -> {
+			kit.players(s) |> std.each(fn(p) if f.carrier = '' & !p.out & p.team != 0 &
+				g.Vec3Distance(p.pos, f.pos) < 1.6 -> if {
+				p.team != f.team & p.carry = 0 -> {
+					f.carrier <- p.id
+					f.away <- true
+					p.carry <- f.team
+					kit.say(s, p.name + ' has the ' + if f.team { 1 -> 'blue', _ -> 'red' } + ' flag')
+				}
+				p.team = f.team & f.away -> {
+					returnFlag(f)
+					kit.say(s, p.name + ' returned the flag')
+				}
+			})
+			if f.away & f.carrier = '' -> {
+				f.timer <- f.timer - dt
+				if f.timer <= 0 -> returnFlag(f)
+			}
+		}
+	}
+}
+
+fn step(ctx, s, dt) if s.phase = kit.Running -> {
+	kit.players(s) |> std.each(fn(p) if p.out -> {
+		p.respawn <- p.respawn - dt
+		if p.respawn <= 0 -> {
+			p.out <- false
+			kit.sendHome(ctx, s, p, random.integer(0, 14))
+		}
+	})
+	if s.mode = 0 -> s.data.flags |> std.each(fn(f) flagStep(ctx, s, f, dt))
+	s.data.left <- s.data.left - dt
+	if s.data.left <= 0 & s.phase = kit.Running -> kit.finish(s, kit.winner(s))
+}
+
+fn shoot(ctx, s, p, dir) if p.cooldown <= 0 & !p.out -> {
+	p.cooldown <- Cooldown
+	eye := geo.up(p.pos, kit.Eye)
+	targets := kit.players(s) |> std.filter(fn(q) q.id != p.id & !q.out &
+		(q.team != p.team | s.phase != kit.Running))
+	hit := kit.hitscan(ctx, targets, eye, dir, Range)
+	kit.emit(s, {
+		type: 'shot'
+		a: geo.up(p.pos, 1.3)
+		b: g.Vec3Add(eye, g.Vec3Scale(dir, hit.t))
+		team: p.team
+		by: p.id
+	})
+	if hit.who != ? & s.phase = kit.Running & p.team != 0 -> splat(ctx, s, p, hit.who)
+}
+
+fn primary(ctx, s, p, dir, power) shoot(ctx, s, p, dir)
+fn interact(ctx, s, p) ?
+fn touch(ctx, s, p) ?
+
+fn objective(ctx, s, p, foes) {
+	if s.mode {
+		1 -> if foe := kit.nearest(p, foes) {
+			? -> ctx.center
+			_ -> foe.pos
+		}
+		_ -> {
+			mine := s.data.flags.(p.team - 1)
+			theirs := s.data.flags.(2 - p.team)
+			if {
+				p.carry != 0 -> mine.home
+				mine.away & mine.carrier = '' -> mine.pos
+				_ -> theirs.pos
+			}
+		}
+	}
+}
+
+fn bot(ctx, s, p, dt) if !p.out & p.team != 0 -> {
+	foes := kit.active(s, 3 - p.team)
+	p.think <- p.think - dt
+	kit.walk(ctx, s, p, objective(ctx, s, p, foes), 4, dt)
+	if p.think <= 0 -> {
+		p.think <- random.number(0.7, 1.4)
+		eye := geo.up(p.pos, kit.Eye)
+		if foe := kit.nearest(p, foes) {
+			? -> ?
+			_ -> {
+				aim := geo.up(foe.pos, 1)
+				d := g.Vec3Distance(eye, aim)
+				if d < 35 -> if world.visible?(ctx.w, eye, aim) -> {
+					wild := Vec3(geo.jitter(0.6), geo.jitter(0.6), geo.jitter(0.6))
+					shoot(ctx, s, p, g.Vec3Normalize(g.Vec3Sub(g.Vec3Add(aim, wild), eye)))
+				}
+			}
+		}
+	}
+}
+
+fn status(s, p) {
+	goal := if s.mode {
+		1 -> 'Team Battle to ' + string(Splats)
+		_ -> 'Capture the Flag to ' + string(Captures)
+	}
+	if s.phase = kit.Running {
+		true -> goal + '  ' + kit.clock(s.data.left)
+		_ -> goal
+	}
+}
+
+game := {
+	name: 'Paintball'
+	help: 'Click to shoot, touch flags to take them'
+	bots: 8
+	modes: ['Capture the Flag', 'Team Battle']
+	charge: false
+	auto: true
+	setup: setup
+	start: start
+	step: step
+	primary: primary
+	interact: interact
+	touch: touch
+	bot: bot
+	status: status
+}

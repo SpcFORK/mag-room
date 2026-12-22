@@ -1,0 +1,195 @@
+// server.oak -- serves the web client and runs multiplayer rooms.
+//
+// Usage: magnolia server.oak [port]      (from the repo root, default 8080)
+//
+// One port for everything: static files over GET, and POST /api/sync, where a
+// client reports where it is plus what it did and gets the room state back.
+// Rooms step lazily, on each request, with the same sim.oak the browser uses.
+// Like VRChat, player movement is owned by the client; rules run here.
+
+std := import('std')
+str := import('str')
+fs := import('fs')
+json := import('json')
+math := import('math')
+g := import('gui-3dmath')
+sim := import('./src/sim')
+kit := import('./src/kit')
+rooms := import('./src/rooms')
+
+Vec3 := g.Vec3
+
+Timeout := 6 // seconds without a sync before a player is dropped
+MaxPlayers := 16
+MaxActions := 24
+
+live := {}
+counter := { n: 0 }
+
+fn openRoom(id) if live.(id) {
+	? -> {
+		level := json.parse(fs.readFile('data/levels/' + id + '.json'))
+		ctx := sim.load(id, level)
+		s := sim.create(ctx)
+		s.useBots <- true
+		r := { ctx: ctx, s: s, last: time() }
+		live.(id) := r
+		r
+	}
+	_ -> live.(id)
+}
+
+fn dropIdle(r, now) {
+	kit.humans(r.s) |> std.each(fn(p) if now - p.seen > Timeout -> {
+		kit.say(r.s, p.name + ' left')
+		sim.removePlayer(r.ctx, r.s, p.id)
+	})
+}
+
+// advance steps the room up to the present in slices of at most 50 ms
+fn advance(r) {
+	now := time()
+	elapsed := math.min(now - r.last, 0.5)
+	r.last <- now
+	fn step(left) if left > 0.001 -> {
+		sim.update(r.ctx, r.s, math.min(left, 0.05))
+		step(left - 0.05)
+	}
+	step(elapsed)
+	dropIdle(r, now)
+}
+
+fn number?(v) if type(v) {
+	:int -> true
+	:float -> v > -100000 & v < 100000
+	_ -> false
+}
+
+fn vector?(v) if type(v) {
+	:object -> number?(v.x) & number?(v.y) & number?(v.z)
+	_ -> false
+}
+
+fn cleanName(v) if type(v) {
+	:string -> {
+		safe := std.slice(v, 0, 16) |> std.filter(fn(c) c >= ' ' & c <= '~')
+		if str.trim(safe) { '' -> 'Player', _ -> str.trim(safe) }
+	}
+	_ -> 'Player'
+}
+
+fn validAction?(a) if type(a) {
+	:object -> if type(a.type) {
+		:string -> if a.type {
+			'primary' -> vector?(a.dir) & (a.power = ? | number?(a.power))
+			'ink' -> vector?(a.pos) & number?(a.line)
+			_ -> true
+		}
+		_ -> false
+	}
+	_ -> false
+}
+
+fn join(r, name) if len(kit.humans(r.s)) < MaxPlayers {
+	true -> {
+		counter.n <- counter.n + 1
+		id := 'p' + string(counter.n) + '-' + string(int(rand() * 1000000))
+		p := sim.addPlayer(r.ctx, r.s, id, name, false)
+		p.seen <- time()
+		kit.say(r.s, name + ' arrived')
+		p
+	}
+	_ -> ?
+}
+
+// view is the room state as one player may see it
+fn view(r, pid) {
+	s := r.s
+	word := s.data.word
+	if word != ? & s.phase = kit.Running & pid != s.data.performer -> s.data.word <- ''
+	body := json.serialize(s)
+	if word != ? -> s.data.word <- word
+	body
+}
+
+fn sync(req) if type(req) {
+	:object -> if req.room != ? & type(req.room) = :string & rooms.find(req.room) != ? {
+		true -> {
+			r := openRoom(req.room)
+			p := if type(req.pid) {
+				:string -> r.s.players.(req.pid)
+				_ -> ?
+			}
+			if p != ? -> if p.bot -> p <- ?
+			if p = ? -> p <- join(r, cleanName(req.name))
+			if p {
+				? -> ?
+				_ -> {
+					p.seen <- time()
+					// trust the position only once the client has seen the last teleport
+					if req.warp = p.warp & vector?(req.pos) & number?(req.yaw) & number?(req.pitch) -> {
+						p.pos <- Vec3(req.pos.x, req.pos.y, req.pos.z)
+						p.yaw <- req.yaw
+						p.pitch <- req.pitch
+						kit.clampBounds(p)
+					}
+					if type(req.actions) = :list ->
+						std.take(req.actions, MaxActions) |> std.each(fn(a) if validAction?(a) ->
+							sim.act(r.ctx, r.s, p.id, a))
+					advance(r)
+					'{"pid":"' + p.id + '","state":' + view(r, p.id) + '}'
+				}
+			}
+		}
+		_ -> ?
+	}
+	_ -> ?
+}
+
+Types := {
+	html: 'text/html; charset=utf-8'
+	js: 'text/javascript; charset=utf-8'
+	css: 'text/css; charset=utf-8'
+	json: 'application/json; charset=utf-8'
+}
+
+fn reply(end, status, kind, body) end({
+	status: status
+	headers: { 'Content-Type': Types.(kind) |> std.default('text/plain'), 'Cache-Control': 'no-cache' }
+	body: body
+})
+
+fn file(end, path, kind) if body := fs.readFile(path) {
+	? -> reply(end, 404, 'txt', 'not found')
+	_ -> reply(end, 200, kind, body)
+}
+
+// only these paths are served, so there is nothing to traverse
+fn serve(req, end) {
+	path := str.split(req.url, '?').0
+	if {
+		req.method = 'POST' & path = '/api/sync' -> if out := sync(json.parse(req.body)) {
+			? -> reply(end, 400, 'txt', 'bad request')
+			_ -> reply(end, 200, 'json', out)
+		}
+		req.method != 'GET' -> reply(end, 405, 'txt', 'method not allowed')
+		path = '/' -> file(end, 'web/index.html', 'html')
+		path = '/app.js' -> file(end, 'web/app.js', 'js')
+		path = '/style.css' -> file(end, 'web/style.css', 'css')
+		str.startsWith?(path, '/levels/') -> {
+			id := std.slice(path, 8)
+			if rooms.find(id) {
+				? -> reply(end, 404, 'txt', 'not found')
+				_ -> file(end, 'data/levels/' + id + '.json', 'json')
+			}
+		}
+		_ -> reply(end, 404, 'txt', 'not found')
+	}
+}
+
+port := args().2 |> std.default('8080')
+listen('0.0.0.0:' + port, fn(evt) if evt.type {
+	:error -> std.println('server error: ' + evt.error)
+	_ -> serve(evt.req, evt.end)
+})
+std.println('Rec Room in Magnolia on http://0.0.0.0:' + port)

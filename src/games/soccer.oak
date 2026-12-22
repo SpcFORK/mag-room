@@ -1,0 +1,168 @@
+// Shield Soccer (ShieldSoccerGame.cs): first to 3, a star pickup makes your
+// team's next goal count double and respawns after 25 s, 2 s goal cooldown.
+
+std := import('std')
+math := import('math')
+g := import('gui-3dmath')
+geo := import('../geo')
+kit := import('../kit')
+
+Vec3 := g.Vec3
+
+ScoreToWin := 3
+StarRespawn := 25
+GoalZ := 40.3
+GoalHalfWidth := 3.3
+GoalHeight := 4
+
+// team 1 defends -z and attacks +z
+fn attack(t) if t { 1 -> 1, _ -> -1 }
+
+fn kickoff(ctx, s) {
+	kit.resetBall(s.balls.0, Vec3(0, 1.5, 0))
+	s.balls.0.rest <- false
+}
+
+fn setup(ctx, s) {
+	s.balls <- [kit.newBall(Vec3(0, 0.6, 0), 0.5, 'soccer')]
+	s.data.cooldown <- 0
+	s.data.star <- { pos: Vec3(9, 1, 0), visible: true, team: 0, timer: 0 }
+}
+
+fn start(ctx, s) {
+	kit.players(s) |> std.each(fn(p) p.bounds <- [-21.5, -42, 21.5, 42])
+	kit.spawnTeams(ctx, s)
+	s.data.star.visible <- true
+	s.data.star.team <- 0
+	kickoff(ctx, s)
+}
+
+fn goal(ctx, s, t) {
+	star := s.data.star
+	n := 1
+	if star.team = t -> {
+		n <- 2
+		star.team <- 0
+		kit.say(s, 'Star goal counts double!')
+	}
+	kit.addScore(s, t, n)
+	s.data.cooldown <- 2
+	kit.emit(s, { type: 'sound', name: 'goal' })
+	kit.say(s, 'GOAL for team ' + string(t))
+	if s.score.(t) >= ScoreToWin {
+		true -> {
+			kit.players(s) |> std.each(fn(p) p.bounds <- ?)
+			kit.finish(s, kit.winner(s))
+		}
+		_ -> {
+			kit.spawnTeams(ctx, s)
+			kickoff(ctx, s)
+		}
+	}
+}
+
+// players bump the ball around with their bodies
+fn dribble(s, p) {
+	b := s.balls.0
+	center := geo.up(p.pos, 0.7)
+	away := g.Vec3Sub(b.pos, center)
+	d := g.Vec3Length(away)
+	if d < b.r + 0.45 & d > 0.01 -> {
+		n := g.Vec3Scale(away, 1 / d)
+		b.vel <- g.Vec3Add(g.Vec3Scale(n, 5), Vec3(0, 1.2, 0))
+		b.pos <- g.Vec3Add(center, g.Vec3Scale(n, b.r + 0.46))
+		b.rest <- false
+		b.team <- p.team
+	}
+}
+
+fn step(ctx, s, dt) {
+	b := s.balls.0
+	if kit.stepBall(ctx, b, dt, 9, 0.65) -> kit.emit(s, { type: 'sound', name: 'bounce' })
+	if s.phase = kit.Running -> {
+		s.data.cooldown <- s.data.cooldown - dt
+		kit.players(s) |> std.each(fn(p) if p.team != 0 -> dribble(s, p))
+		if s.data.cooldown <= 0 & math.abs(b.pos.x) < GoalHalfWidth & b.pos.y < GoalHeight -> if {
+			b.pos.z > GoalZ -> goal(ctx, s, 1)
+			b.pos.z < -GoalZ -> goal(ctx, s, 2)
+		}
+		if math.abs(b.pos.x) > 23 | math.abs(b.pos.z) > 46 -> kickoff(ctx, s)
+		star := s.data.star
+		if star.visible {
+			true -> kit.players(s) |> std.each(fn(p) if star.visible & p.team != 0 &
+				geo.flatDist(p.pos, star.pos) < 1.2 -> {
+				star.visible <- false
+				star.team <- p.team
+				star.timer <- StarRespawn
+				kit.say(s, 'Team ' + string(p.team) + ' grabbed the star')
+			})
+			_ -> {
+				star.timer <- star.timer - dt
+				if star.timer <= 0 -> {
+					star.visible <- true
+					star.team <- 0
+				}
+			}
+		}
+	}
+}
+
+fn bat(s, p, dir) {
+	b := s.balls.0
+	if p.cooldown <= 0 & g.Vec3Distance(geo.up(p.pos, 1), b.pos) < 2.6 -> {
+		b.vel <- Vec3(dir.x * 17, math.clamp(dir.y * 14 + 4, 2, 11), dir.z * 17)
+		b.rest <- false
+		b.by <- p.id
+		p.cooldown <- 0.6
+		kit.emit(s, { type: 'sound', name: 'paddle' })
+	}
+}
+
+fn primary(ctx, s, p, dir, power) if p.team != 0 -> bat(s, p, dir)
+fn interact(ctx, s, p) ?
+fn touch(ctx, s, p) ?
+
+// the first bot of a team chases the ball, the others hang back as keepers
+fn bot(ctx, s, p, dt) if p.team != 0 -> {
+	b := s.balls.0
+	way := attack(p.team)
+	bots := kit.team(s, p.team) |> std.filter(fn(q) q.bot)
+	keeper? := len(bots) > 1 & p.id != bots.0.id
+	if keeper? & b.pos.z * way > -10 {
+		true -> {
+			target := Vec3(math.clamp(b.pos.x, -3, 3), p.pos.y, -way * 36)
+			kit.walk(ctx, s, p, target, 4.5, dt)
+		}
+		_ -> {
+			// get behind the ball relative to the other goal
+			behind := Vec3(b.pos.x + b.pos.x * 0.04, p.pos.y, b.pos.z - way * 1.1)
+			kit.walk(ctx, s, p, behind, 4.8, dt)
+		}
+	}
+	p.yaw <- geo.facing(p.pos, b.pos)
+	if (b.pos.z - p.pos.z) * way > 0 -> {
+		aim := Vec3(geo.jitter(2.5), 0, way * GoalZ)
+		bat(s, p, g.Vec3Normalize(g.Vec3Sub(aim, Vec3(b.pos.x, 0, b.pos.z))))
+	}
+}
+
+fn status(s, p) 'First to ' + string(ScoreToWin) + if s.data.star.team {
+	0 -> ''
+	_ -> '  team ' + string(s.data.star.team) + ' holds the star'
+}
+
+game := {
+	name: 'Shield Soccer'
+	help: 'Run into the ball, click to smash it with your shield'
+	bots: 4
+	modes: []
+	charge: false
+	setup: setup
+	start: start
+	step: step
+	primary: primary
+	interact: interact
+	touch: touch
+	bot: bot
+	status: status
+}

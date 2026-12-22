@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rec Room in Magnolia</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="labels"></div>
+<header>
+  <h1 id="title"></h1>
+  <div id="score"></div>
+  <div id="status"></div>
+</header>
+<div id="corner"></div>
+<pre id="feed"></pre>
+<div id="center"></div>
+<div id="cross"></div>
+<footer>
+  <div id="lobby"></div>
+  <div id="actions"></div>
+  <div class="meter"><i id="power"></i></div>
+  <div id="hint"></div>
+</footer>
+<div id="loading">Loading room...</div>
+<div id="menu">
+  <div class="panel">
+    <h2>Rec Room, in Magnolia</h2>
+    <p>A fan recreation of the 2017 activities. Pick a room.</p>
+    <label>Name <input id="name" maxlength="16" value="Player"></label>
+    <label><input id="online" type="checkbox"> Online (share rooms through this server)</label>
+    <div id="rooms"></div>
+    <p class="keys">Click the view to capture the mouse &middot; WASD move &middot; Shift sprint &middot; Space jump &middot;
+      left click act &middot; E / right click interact &middot; arrows turn &middot; R respawn &middot; Q menu &middot; Esc frees the mouse</p>
+    <div id="resume"></div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

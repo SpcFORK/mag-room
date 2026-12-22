@@ -1,0 +1,305 @@
+// Disc Golf (DiscGolfGame.cs), holes and par names from the original. The
+// VRChat version shared one disc and only counted basket entries; here every
+// player has a disc and every throw is a stroke.
+
+std := import('std')
+math := import('math')
+random := import('random')
+g := import('gui-3dmath')
+geo := import('../geo')
+kit := import('../kit')
+world := import('../world')
+
+Vec3 := g.Vec3
+
+Par := 3
+HoleSeconds := 180
+Reach := 2.5
+
+// holes pairs each tee with its basket, ordered by hole number
+fn holes(ctx) std.range(1, 19) |> std.map(fn(n) {
+	tees := ctx.marks.tees |> std.filter(fn(t) t.0 = n)
+	baskets := ctx.marks.baskets |> std.filter(fn(b) b.0 = n)
+	if len(tees) > 0 & len(baskets) > 0 {
+		true -> {
+			[_, tx, ty, tz] := tees.0
+			[_, bx, by, bz] := baskets.0
+			{ n: n, tee: Vec3(tx, ty, tz), basket: Vec3(bx, by, bz) }
+		}
+		_ -> ?
+	}
+}) |> std.filter(fn(h) h != ?)
+
+fn newDisc(owner, pos) {
+	{
+		owner: owner
+		pos: geo.up(pos, 0.1)
+		vel: Vec3(0, 0, 0)
+		lie: geo.up(pos, 0.1)
+		flying: false
+		strokes: 0
+		total: 0
+		done: false
+	}
+}
+
+fn setup(ctx, s) {
+	s.data.holes <- holes(ctx)
+	s.data.hole <- 0
+	s.data.discs <- {}
+	s.data.left <- HoleSeconds
+}
+
+fn hole(s) s.data.holes.(s.data.hole)
+
+fn teeOff(ctx, s) {
+	h := hole(s)
+	s.data.left <- HoleSeconds
+	kit.players(s) |> std.each(fn(p, i) if p.team != 0 -> {
+		total := if d := s.data.discs.(p.id) {
+			? -> 0
+			_ -> d.total
+		}
+		d := newDisc(p.id, h.tee)
+		d.total <- total
+		s.data.discs.(p.id) := d
+		face := geo.facing(h.tee, h.basket)
+		side := (i % 4) - 1.5
+		pos := Vec3(h.tee.x + cos(face) * side * 0.7, h.tee.y + 0.4, h.tee.z - sin(face) * side * 0.7)
+		kit.teleport(s, p, pos, face)
+	})
+	kit.say(s, 'Hole ' + string(h.n) + '  par ' + string(Par))
+}
+
+fn start(ctx, s) {
+	s.data.hole <- 0
+	s.data.discs <- {}
+	teeOff(ctx, s)
+}
+
+fn term(strokes) if strokes {
+	1 -> 'HOLE IN ONE!'
+	_ -> if strokes - Par {
+		-3 -> 'ALBATROSS'
+		-2 -> 'EAGLE'
+		-1 -> 'BIRDIE'
+		0 -> 'PAR'
+		1 -> 'BOGEY'
+		2 -> 'DOUBLE BOGEY'
+		3 -> 'TRIPLE BOGEY'
+		_ -> string(strokes) + ' throws'
+	}
+}
+
+fn fly(vel, h) {
+	speed := math.hypot(0, 0, vel.x, vel.z)
+	drag := 1 - 0.3 * h
+	vel.x <- vel.x * drag
+	vel.z <- vel.z * drag
+	vel.y <- vel.y - (9.8 - math.min(7.5, speed * 0.5)) * h
+}
+
+fn flight(ctx, s, p, d, dt) {
+	basket := hole(s).basket
+	steps := 1 + int(g.Vec3Length(d.vel) * dt / 0.2)
+	h := dt / steps
+	fn sub(i) if i < steps & d.flying -> {
+		fly(d.vel, h)
+		d.pos <- g.Vec3Add(d.pos, g.Vec3Scale(d.vel, h))
+		if geo.flatDist(d.pos, basket) < 0.65 & d.pos.y > basket.y - 0.2 &
+			d.pos.y < basket.y + 1.8 {
+			true -> {
+				d.flying <- false
+				d.done <- true
+				d.pos <- geo.up(basket, 0.8)
+				kit.emit(s, { type: 'sound', name: 'goal' })
+				kit.say(s, p.name + ': ' + term(d.strokes))
+			}
+			_ -> if n := world.pushSphere(ctx.w, d.pos, 0.1) {
+				? -> ?
+				_ -> {
+					into := g.Vec3Dot(d.vel, n)
+					if into < 0 -> d.vel <- g.Vec3Sub(d.vel, g.Vec3Scale(n, into * 1.25))
+					if n.y > 0.7 {
+						true -> {
+							d.vel <- g.Vec3Scale(d.vel, 0.55)
+							if g.Vec3Length(d.vel) < 2.5 -> {
+								d.flying <- false
+								d.lie <- geo.copy(d.pos)
+							}
+						}
+						_ -> d.vel <- g.Vec3Scale(d.vel, 0.6)
+					}
+				}
+			}
+		}
+		// out of bounds: throw again from the last lie with a penalty stroke
+		if d.pos.y < ctx.w.floor - 4 | math.abs(d.pos.x) > 100 | math.abs(d.pos.z) > 112 -> {
+			d.flying <- false
+			d.pos <- geo.copy(d.lie)
+			d.strokes <- d.strokes + 1
+			kit.say(s, p.name + ' is out of bounds (+1)')
+		}
+		sub(i + 1)
+	}
+	sub(0)
+}
+
+fn endHole(ctx, s) {
+	kit.players(s) |> std.each(fn(p) if d := s.data.discs.(p.id) {
+		? -> ?
+		_ -> {
+			if !d.done -> d.strokes <- math.max(d.strokes + 1, Par + 3)
+			d.total <- d.total + d.strokes
+		}
+	})
+	if s.data.hole + 1 < len(s.data.holes) {
+		true -> {
+			s.data.hole <- s.data.hole + 1
+			teeOff(ctx, s)
+		}
+		_ -> {
+			best := { name: 'Nobody', total: 100000 }
+			kit.players(s) |> std.each(fn(p) if d := s.data.discs.(p.id) {
+				? -> ?
+				_ -> if d.total < best.total -> {
+					best.total <- d.total
+					best.name <- p.name
+				}
+			})
+			kit.finish(s, best.name + ' wins with ' + string(best.total) + ' throws')
+		}
+	}
+}
+
+fn step(ctx, s, dt) if s.phase = kit.Running -> {
+	open := { n: 0, seen: 0 }
+	kit.players(s) |> std.each(fn(p) if d := s.data.discs.(p.id) {
+		? -> ?
+		_ -> {
+			open.seen <- open.seen + 1
+			if d.flying -> flight(ctx, s, p, d, dt)
+			if !d.done -> open.n <- open.n + 1
+		}
+	})
+	s.data.left <- s.data.left - dt
+	if open.seen > 0 & (open.n = 0 | s.data.left <= 0) -> {
+		s.data.over <- s.data.over + dt
+		if s.data.over > 2.5 -> {
+			s.data.over <- 0
+			endHole(ctx, s)
+		}
+	}
+}
+
+fn primary(ctx, s, p, dir, power) if s.phase = kit.Running -> if d := s.data.discs.(p.id) {
+	? -> ?
+	_ -> if !d.flying & !d.done & p.cooldown <= 0 & geo.flatDist(p.pos, d.pos) < Reach {
+		true -> {
+			p.cooldown <- 0.8
+			speed := 6 + 22 * power
+			d.lie <- geo.copy(d.pos)
+			d.pos <- g.Vec3Add(geo.up(p.pos, 1.35), g.Vec3Scale(dir, 0.5))
+			d.vel <- g.Vec3Scale(g.Vec3Normalize(Vec3(dir.x, dir.y + 0.12, dir.z)), speed)
+			d.flying <- true
+			d.strokes <- d.strokes + 1
+			kit.emit(s, { type: 'sound', name: 'throw' })
+		}
+		_ -> ?
+	}
+}
+
+// interact walks you to your disc (the original teleported too)
+fn interact(ctx, s, p) if d := s.data.discs.(p.id) {
+	? -> ?
+	_ -> if !d.flying & !d.done -> {
+		face := geo.facing(d.pos, hole(s).basket)
+		kit.teleport(s, p, Vec3(d.pos.x - sin(face), d.pos.y + 0.1, d.pos.z - cos(face)), face)
+	}
+}
+
+fn touch(ctx, s, p) ?
+
+// landing predicts where a throw would first touch the ground
+fn landing(ctx, from, vel) {
+	pos := geo.copy(from)
+	v := geo.copy(vel)
+	fn run(i) if i < 60 -> {
+		fly(v, 0.1)
+		pos <- g.Vec3Add(pos, g.Vec3Scale(v, 0.1))
+		if pos.y > world.floorAt(ctx.w, pos.x, pos.y + 1, pos.z) -> run(i + 1)
+	}
+	run(0)
+	pos
+}
+
+fn bot(ctx, s, p, dt) if d := s.data.discs.(p.id) {
+	? -> ?
+	_ -> if s.phase = kit.Running & !d.flying & !d.done -> {
+		p.think <- p.think - dt
+		basket := hole(s).basket
+		if geo.flatDist(p.pos, d.pos) > Reach -> interact(ctx, s, p)
+		if p.think <= 0 & geo.flatDist(p.pos, d.pos) <= Reach -> {
+			p.think <- random.number(2.5, 4)
+			from := geo.up(p.pos, 1.35)
+			face := geo.facing(from, basket) + geo.jitter(0.09)
+			range := geo.flatDist(from, basket)
+			p.yaw <- face
+			if range < 7 {
+				true -> {
+					d.lie <- geo.copy(d.pos)
+					d.pos <- from
+					lift := basket.y + 0.9 - from.y + range * 0.18
+					aim := Vec3(sin(face) * range, lift, cos(face) * range)
+					d.vel <- g.Vec3Scale(g.Vec3Normalize(aim), 4 + range * 1.05)
+					d.flying <- true
+					d.strokes <- d.strokes + 1
+				}
+				_ -> {
+					// try a few strengths and keep the one landing closest
+					best := { power: 1, miss: 100000 }
+					[0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 1] |> std.each(fn(power) {
+						dir := g.Vec3Normalize(Vec3(sin(face), 0.34, cos(face)))
+						end := landing(ctx, from, g.Vec3Scale(dir, 6 + 22 * power))
+						miss := geo.flatDist(end, basket)
+						if miss < best.miss -> {
+							best.miss <- miss
+							best.power <- power
+						}
+					})
+					primary(ctx, s, p, Vec3(sin(face), 0.22, cos(face)), best.power)
+				}
+			}
+		}
+	}
+}
+
+fn status(s, p) if s.phase = kit.Running {
+	true -> {
+		mine := if d := s.data.discs.(p.id) {
+			? -> ''
+			_ -> '  throws ' + string(d.strokes) + '  total ' + string(d.total)
+		}
+		'Hole ' + string(hole(s).n) + '/' + string(len(s.data.holes)) + '  par ' + string(Par) + mine
+	}
+	_ -> string(len(s.data.holes)) + ' holes'
+}
+
+game := {
+	name: 'Disc Golf'
+	help: 'Hold click to charge a throw, E returns you to your disc'
+	bots: 3
+	modes: []
+	charge: true
+	setup: fn(ctx, s) {
+		setup(ctx, s)
+		s.data.over <- 0
+	}
+	start: start
+	step: step
+	primary: primary
+	interact: interact
+	touch: touch
+	bot: bot
+	status: status
+}

@@ -1,0 +1,195 @@
+// sim.oak -- the authoritative room simulation. The browser runs it for solo
+// play against bots; the server runs the same code for multiplayer. Player
+// movement is owned by whoever controls the player (as in VRChat); everything
+// else -- balls, scores, flags, monsters -- is decided here.
+
+std := import('std')
+math := import('math')
+g := import('gui-3dmath')
+geo := import('./geo')
+world := import('./world')
+kit := import('./kit')
+rooms := import('./rooms')
+
+Vec3 := g.Vec3
+
+BotNames := ['Coach', 'Sparky', 'Pixel', 'Waffles', 'Echo', 'Mango', 'Biscuit', 'Nova', 'Ziggy']
+
+fn average(list, fallback) if list {
+	? -> fallback
+	_ -> {
+		sum := list |> std.reduce(Vec3(0, 0, 0), fn(acc, p) g.Vec3Add(acc, geo.fromList(p)))
+		g.Vec3Scale(sum, 1 / len(list))
+	}
+}
+
+// load builds the static context for a room from its parsed level data
+fn load(id, level) {
+	room := rooms.find(id)
+	w := world.build(level, room.floor)
+	if room.shell != ? -> {
+		[x0, z0, x1, z1, h] := room.shell
+		cx := (x0 + x1) / 2
+		cz := (z0 + z1) / 2
+		hx := (x1 - x0) / 2
+		hz := (z1 - z0) / 2
+		world.addBox(w, [cx, h / 2, z0 - 0.25, hx, h / 2, 0.25], true)
+		world.addBox(w, [cx, h / 2, z1 + 0.25, hx, h / 2, 0.25], true)
+		world.addBox(w, [x0 - 0.25, h / 2, cz, 0.25, h / 2, hz], true)
+		world.addBox(w, [x1 + 0.25, h / 2, cz, 0.25, h / 2, hz], true)
+	}
+	origin := if pre := level.marks.pre {
+		? -> Vec3(0, 1, 0)
+		_ -> geo.fromList(pre.0)
+	}
+	// some original floors were meshes: stand those spawns on a platform
+	if origin.y - world.floorAt(w, origin.x, origin.y + 0.6, origin.z) > 0.8 ->
+		world.addBox(w, [origin.x, origin.y - 0.25, origin.z, 9, 0.25, 9], true)
+	center := average(level.marks.team1, ?)
+	center := if center {
+		? -> Vec3(0, origin.y, 0)
+		_ -> g.Vec3Scale(g.Vec3Add(center, average(level.marks.team2, center)), 0.5)
+	}
+	if room.game.casual -> center <- Vec3(origin.x + 4, origin.y, origin.z)
+	if id = 'dorm' -> center <- Vec3(0, origin.y, 0)
+	{
+		id: id
+		room: room
+		level: level
+		marks: level.marks
+		game: room.game
+		w: w
+		origin: origin
+		center: center
+		yaw: geo.facing(origin, center)
+	}
+}
+
+fn create(ctx) {
+	s := kit.newState(ctx.id)
+	ctx.game.setup(ctx, s)
+	s
+}
+
+fn addPlayer(ctx, s, id, name, bot) {
+	p := kit.newPlayer(id, name, bot)
+	s.players.(id) := p
+	kit.teleport(s, p, kit.spawnPoint(ctx, p, len(s.players) - 1), ctx.yaw)
+	p
+}
+
+fn removePlayer(ctx, s, id) if p := s.players.(id) {
+	? -> ?
+	_ -> {
+		kit.release(s, p)
+		if ctx.game.name = 'Paintball' & p.carry != 0 -> {
+			f := s.data.flags.(p.carry - 1)
+			f.carrier <- ''
+			f.timer <- 20
+		}
+		s.players.(id) := _
+	}
+}
+
+fn bots(s) kit.players(s) |> std.filter(fn(p) p.bot)
+
+fn removeBots(ctx, s) bots(s) |> std.each(fn(p) removePlayer(ctx, s, p.id))
+
+// fillBots tops the teams up to the size the activity wants
+fn fillBots(ctx, s) {
+	fn add(i) if len(s.players) < ctx.game.bots & i < len(BotNames) -> {
+		id := 'bot' + string(i)
+		if s.players.(id) = ? -> {
+			p := addPlayer(ctx, s, id, BotNames.(i), true)
+			kit.join(s, p)
+			if ctx.game.coop -> p.team <- 1
+			kit.sendHome(ctx, s, p, i)
+		}
+		add(i + 1)
+	}
+	add(0)
+}
+
+fn startMatch(ctx, s, p) if ctx.game.casual != true & (s.phase = kit.Lobby | s.phase = kit.Results) -> {
+	if p.team = 0 -> kit.join(s, p)
+	if ctx.game.coop -> p.team <- 1
+	if s.useBots -> fillBots(ctx, s)
+	s.score <- [0, 0, 0]
+	s.phase <- kit.Starting
+	s.timer <- 3
+	s.msg <- ''
+	kit.say(s, 'Get ready...')
+}
+
+fn stopMatch(ctx, s) {
+	s.phase <- kit.Lobby
+	s.timer <- 0
+	s.score <- [0, 0, 0]
+	removeBots(ctx, s)
+	kit.players(s) |> std.each(fn(p) {
+		p.out <- false
+		p.bounds <- ?
+		p.carry <- 0
+		p.ball <- -1
+	})
+	ctx.game.setup(ctx, s)
+}
+
+// act applies one player intent: { type, dir?, power?, pos?, line? }
+fn act(ctx, s, pid, a) if p := s.players.(pid) {
+	? -> ?
+	_ -> if a.type {
+		'primary' -> {
+			d := g.Vec3Normalize(Vec3(a.dir.x, a.dir.y, a.dir.z))
+			power := math.clamp(a.power |> std.default(1), 0, 1)
+			ctx.game.primary(ctx, s, p, d, power)
+		}
+		'interact' -> ctx.game.interact(ctx, s, p)
+		'join' -> kit.join(s, p)
+		'switch' -> if ctx.game.coop != true & p.team != 0 -> kit.switchTeam(s, p)
+		'mode' -> if s.phase != kit.Running & len(ctx.game.modes) > 0 -> {
+			s.mode <- (s.mode + 1) % len(ctx.game.modes)
+			kit.say(s, 'Mode: ' + ctx.game.modes.(s.mode))
+		}
+		'start' -> startMatch(ctx, s, p)
+		'stop' -> stopMatch(ctx, s)
+		'bots' -> {
+			s.useBots <- !s.useBots
+			if !s.useBots -> removeBots(ctx, s)
+			kit.say(s, if s.useBots { true -> 'Bots will fill the teams', _ -> 'Bots off' })
+		}
+		'got' -> if ctx.game.answer != ? -> ctx.game.answer(ctx, s, p, true)
+		'skip' -> if ctx.game.answer != ? -> ctx.game.answer(ctx, s, p, false)
+		'ink' -> if ctx.game.ink != ? ->
+			ctx.game.ink(ctx, s, p, Vec3(a.pos.x, a.pos.y, a.pos.z), a.line)
+	}
+}
+
+// update advances the room by dt seconds (callers keep dt <= 0.05)
+fn update(ctx, s, dt) {
+	s.t <- s.t + dt
+	everyone := kit.players(s)
+	everyone |> std.each(fn(p) if p.cooldown > 0 -> p.cooldown <- p.cooldown - dt)
+	if s.phase {
+		1 -> {
+			s.timer <- s.timer - dt
+			if s.timer <= 0 -> {
+				s.phase <- kit.Running
+				ctx.game.start(ctx, s)
+				kit.say(s, 'GO!')
+			}
+		}
+		3 -> {
+			s.timer <- s.timer - dt
+			if s.timer <= 0 -> s.phase <- kit.Lobby
+		}
+	}
+	everyone |> std.each(fn(p) if {
+		p.bot & s.phase = kit.Running -> ctx.game.bot(ctx, s, p, dt)
+		!p.bot -> ctx.game.touch(ctx, s, p)
+	})
+	ctx.game.step(ctx, s, dt)
+	kit.updateHeld(s)
+}
+
+fn status(ctx, s, p) ctx.game.status(s, p)

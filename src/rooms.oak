@@ -1,0 +1,46 @@
+// rooms.oak -- the room list. Level data comes from data/levels/<id>.json;
+// this adds what the box colliders cannot carry: which game runs there, the
+// sky colour, the floor plane, and walls for rooms that used meshes.
+
+std := import('std')
+
+dodgeball := import('./games/dodgeball')
+paddleball := import('./games/paddleball')
+soccer := import('./games/soccer')
+paintball := import('./games/paintball')
+discgolf := import('./games/discgolf')
+charades := import('./games/charades')
+quest := import('./games/quest')
+hangout := import('./games/hangout')
+
+// shell is [x0, z0, x1, z1, height]; floor is the height of the safety plane
+list := [
+	{ id: 'lockerroom', title: 'Locker Room', game: hangout.game, floor: 0, sky: [0.16, 0.2, 0.27] }
+	{ id: 'dorm', title: 'Dorm Room', game: hangout.game, floor: 0, sky: [0.2, 0.17, 0.15] }
+	{
+		id: 'dodgeball', title: 'Dodgeball', game: dodgeball.game, floor: 0
+		sky: [0.14, 0.17, 0.22], shell: [-12, -18, 12, 18, 9]
+	}
+	{ id: 'paddleball', title: 'Paddleball', game: paddleball.game, floor: 0, sky: [0.1, 0.13, 0.19] }
+	{ id: 'soccer', title: 'Shield Soccer', game: soccer.game, floor: 0, sky: [0.08, 0.1, 0.17] }
+	{ id: 'river', title: 'Paintball: River', game: paintball.game, floor: -8, sky: [0.55, 0.74, 0.92] }
+	{
+		id: 'homestead', title: 'Paintball: Homestead', game: paintball.game, floor: -8
+		sky: [0.62, 0.77, 0.88]
+	}
+	{ id: 'quarry', title: 'Paintball: Quarry', game: paintball.game, floor: -12, sky: [0.8, 0.72, 0.6] }
+	{ id: 'discgolf', title: 'Disc Golf', game: discgolf.game, floor: -6, sky: [0.55, 0.76, 0.95] }
+	{ id: 'discmini', title: 'Disc Golf Mini', game: discgolf.game, floor: 0.55, sky: [0.6, 0.7, 0.9] }
+	{
+		id: 'charades', title: '3D Charades', game: charades.game, floor: 0
+		sky: [0.12, 0.08, 0.14], shell: [-10, -15, 10, 8, 9]
+	}
+	{ id: 'quest', title: 'Epic Quest', game: quest.game, floor: -20, sky: [0.07, 0.06, 0.1] }
+	{ id: 'eventroom', title: 'Event Room', game: hangout.game, floor: -0.2, sky: [0.1, 0.09, 0.2] }
+	{ id: 'karts', title: 'Kart Track (prototype)', game: hangout.game, floor: -8, sky: [0.6, 0.75, 0.9] }
+]
+
+fn find(id) if found := list |> std.filter(fn(r) r.id = id) {
+	[] -> ?
+	_ -> found.0
+}

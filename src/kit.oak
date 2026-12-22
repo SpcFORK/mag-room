@@ -1,0 +1,350 @@
+// kit.oak -- shared rules: players, teams, scoreboard, balls, events, bots.
+//
+// Room state is plain data (numbers, strings, lists, objects) so the server can
+// send it as JSON. Functions and the collision world live in ctx instead.
+//
+// The scoreboard mirrors ActivityScoreboard.cs from the VRChat recreation:
+// lobby -> 3 s countdown -> running -> results, teams balanced on join.
+
+std := import('std')
+math := import('math')
+random := import('random')
+g := import('gui-3dmath')
+geo := import('./geo')
+world := import('./world')
+
+Vec3 := g.Vec3
+
+Lobby := 0
+Starting := 1
+Running := 2
+Results := 3
+
+Eye := 1.55
+
+fn newState(room) {
+	{
+		room: room
+		phase: Lobby
+		mode: 0
+		timer: 0
+		score: [0, 0, 0]
+		players: {}
+		balls: []
+		events: []
+		seq: 0
+		t: 0
+		msg: ''
+		data: {}
+	}
+}
+
+fn emit(s, ev) {
+	s.seq <- s.seq + 1
+	ev.n := s.seq
+	s.events << ev
+	if len(s.events) > 40 -> s.events <- std.slice(s.events, len(s.events) - 40)
+}
+
+fn say(s, text) emit(s, { type: 'msg', text: text })
+
+fn players(s) keys(s.players) |> std.map(fn(k) s.players.(k))
+fn team(s, t) players(s) |> std.filter(fn(p) p.team = t)
+fn active(s, t) team(s, t) |> std.filter(fn(p) !p.out)
+fn humans(s) players(s) |> std.filter(fn(p) !p.bot)
+
+fn newPlayer(id, name, bot) {
+	{
+		id: id
+		name: name
+		bot: bot
+		team: 0
+		pos: Vec3(0, 0, 0)
+		yaw: 0
+		pitch: 0
+		out: false
+		respawn: 0
+		cooldown: 0
+		warp: 0
+		ball: -1
+		carry: 0
+		bounds: ?
+		vy: 0
+		ground: true
+		think: 0
+		path: []
+		goalx: 0
+		goalz: 0
+		stuck: 0
+	}
+}
+
+// teleport moves a player authoritatively; clients adopt pos when warp changes
+fn teleport(s, p, pos, yaw) {
+	p.pos <- geo.copy(pos)
+	p.yaw <- yaw
+	p.warp <- p.warp + 1
+	p.vy <- 0
+	p.path <- []
+}
+
+// spot returns the i-th marker with this name (wrapping), jittered if reused
+fn spot(ctx, name, i) if list := ctx.marks.(name) {
+	? -> ?
+	_ -> {
+		v := geo.fromList(list.(i % len(list)))
+		if i >= len(list) -> v.x <- v.x + geo.jitter(1.5)
+		v
+	}
+}
+
+fn spawnPoint(ctx, p, i) {
+	name := if p.team {
+		1 -> 'team1'
+		2 -> 'team2'
+		_ -> 'pre'
+	}
+	if v := spot(ctx, name, i) {
+		? -> if w := spot(ctx, 'pre', i) {
+			? -> geo.copy(ctx.origin)
+			_ -> w
+		}
+		_ -> v
+	}
+}
+
+fn sendHome(ctx, s, p, i) {
+	pos := spawnPoint(ctx, p, i)
+	teleport(s, p, pos, geo.facing(pos, ctx.center))
+}
+
+fn spawnTeams(ctx, s) [1, 2] |> std.each(fn(t) team(s, t) |> std.each(fn(p, i) sendHome(ctx, s, p, i)))
+
+fn join(s, p) if p.team = 0 & s.phase != Running -> {
+	one := len(team(s, 1))
+	two := len(team(s, 2))
+	p.team <- if one <= two { true -> 1, _ -> 2 }
+	say(s, p.name + ' joined team ' + string(p.team))
+}
+
+fn switchTeam(s, p) if s.phase != Running -> {
+	p.team <- if p.team { 1 -> 2, _ -> 1 }
+	say(s, p.name + ' is now on team ' + string(p.team))
+}
+
+fn finish(s, text) {
+	s.phase <- Results
+	s.timer <- 12
+	s.msg <- text
+	say(s, text)
+}
+
+fn winner(s) if {
+	s.score.1 > s.score.2 -> 'Team 1 wins ' + string(s.score.1) + '-' + string(s.score.2)
+	s.score.2 > s.score.1 -> 'Team 2 wins ' + string(s.score.2) + '-' + string(s.score.1)
+	_ -> 'Draw ' + string(s.score.1) + '-' + string(s.score.2)
+}
+
+fn addScore(s, t, n) s.score.(t) := s.score.(t) + n
+
+fn clock(seconds) {
+	n := math.max(0, int(seconds))
+	rest := n % 60
+	string(int(n / 60)) + ':' + if rest < 10 { true -> '0', _ -> '' } + string(rest)
+}
+
+// ---- balls ---------------------------------------------------------------
+
+fn newBall(pos, radius, kind) {
+	{
+		pos: geo.copy(pos)
+		home: geo.copy(pos)
+		vel: Vec3(0, 0, 0)
+		r: radius
+		kind: kind
+		holder: ''
+		live: false
+		by: ''
+		team: 0
+		rest: true
+	}
+}
+
+fn resetBall(b, pos) {
+	b.pos <- geo.copy(pos)
+	b.vel <- Vec3(0, 0, 0)
+	b.holder <- ''
+	b.live <- false
+	b.by <- ''
+	b.rest <- true
+}
+
+// stepBall integrates a free ball and bounces it; returns whether it hit
+fn stepBall(ctx, b, dt, gravity, bounce) if b.holder = '' & !b.rest {
+	true -> {
+		speed := g.Vec3Length(b.vel)
+		steps := 1 + int(speed * dt / math.max(b.r, 0.15))
+		h := dt / steps
+		state := { hit: false }
+		fn sub(i) if i < steps -> {
+			b.vel.y <- b.vel.y - gravity * h
+			b.pos <- g.Vec3Add(b.pos, g.Vec3Scale(b.vel, h))
+			if n := world.pushSphere(ctx.w, b.pos, b.r) {
+				? -> ?
+				_ -> {
+					into := g.Vec3Dot(b.vel, n)
+					if into < 0 -> {
+						b.vel <- g.Vec3Sub(b.vel, g.Vec3Scale(n, into * (1 + bounce)))
+						if into < -2 -> state.hit <- true
+					}
+					if n.y > 0.7 -> {
+						k := 1 - math.min(1, 1.2 * h)
+						b.vel.x <- b.vel.x * k
+						b.vel.z <- b.vel.z * k
+						if g.Vec3Length(b.vel) < 0.35 -> {
+							b.rest <- true
+							b.live <- false
+							b.vel <- Vec3(0, 0, 0)
+						}
+					}
+				}
+			}
+			sub(i + 1)
+		}
+		sub(0)
+		if b.pos.y < ctx.w.floor - 5 -> resetBall(b, b.home)
+		state.hit
+	}
+	_ -> false
+}
+
+fn carryPosition(p) {
+	f := geo.forward(p.yaw, 0)
+	Vec3(p.pos.x + f.x * 0.45 + f.z * 0.25, p.pos.y + 1.15, p.pos.z + f.z * 0.45 - f.x * 0.25)
+}
+
+fn updateHeld(s) s.balls |> std.each(fn(b) if b.holder != '' -> if p := s.players.(b.holder) {
+	? -> resetBall(b, b.home)
+	_ -> b.pos <- carryPosition(p)
+})
+
+fn release(s, p) if p.ball >= 0 -> {
+	if b := s.balls.(p.ball) {
+		? -> ?
+		_ -> {
+			b.holder <- ''
+			b.rest <- false
+		}
+	}
+	p.ball <- -1
+}
+
+// grab picks up the nearest free, slow ball within reach
+fn grab(s, p, reach) if p.ball < 0 & !p.out -> {
+	best := { i: -1, d: reach }
+	hand := geo.up(p.pos, 0.6)
+	s.balls |> std.each(fn(b, i) if b.holder = '' & !(b.live & g.Vec3Length(b.vel) > 4) -> {
+		d := g.Vec3Distance(hand, b.pos)
+		if d < best.d -> {
+			best.d <- d
+			best.i <- i
+		}
+	})
+	if best.i >= 0 -> {
+		p.ball <- best.i
+		b := s.balls.(best.i)
+		b.holder <- p.id
+		b.live <- false
+		b.rest <- false
+		emit(s, { type: 'sound', name: 'pickup' })
+	}
+}
+
+fn throwBall(s, p, dir, speed) if p.ball >= 0 -> {
+	b := s.balls.(p.ball)
+	p.ball <- -1
+	b.holder <- ''
+	b.pos <- g.Vec3Add(geo.up(p.pos, 1.4), g.Vec3Scale(dir, 0.6))
+	b.vel <- g.Vec3Scale(dir, speed)
+	b.live <- true
+	b.rest <- false
+	b.by <- p.id
+	b.team <- p.team
+	emit(s, { type: 'sound', name: 'throw' })
+}
+
+// ---- shooting ------------------------------------------------------------
+
+// hitscan returns { t, who } for the first body or wall along a shot
+fn hitscan(ctx, targets, origin, dir, range) {
+	best := { t: world.raycast(ctx.w, origin, dir, range), who: ? }
+	targets |> std.each(fn(q) [0.45, 0.95, 1.5] |> std.each(fn(h) {
+		sphere := g.Sphere3D(q.pos.x, q.pos.y + h, q.pos.z, 0.36)
+		hit := g.raySphere3DIntersect(origin, dir, sphere)
+		if hit.hit & hit.t < best.t -> {
+			best.t <- hit.t
+			best.who <- q
+		}
+	}))
+	best
+}
+
+// ---- bots ----------------------------------------------------------------
+
+// walk steers a bot toward a target, following a grid path when blocked
+fn walk(ctx, s, p, target, speed, dt) {
+	if math.hypot(p.goalx, p.goalz, target.x, target.z) > 3 -> p.path <- []
+	p.goalx <- target.x
+	p.goalz <- target.z
+	aim := { v: target }
+	if len(p.path) > 0 -> {
+		if geo.flatDist(p.pos, p.path.0) < 0.6 -> p.path <- std.slice(p.path, 1)
+		if len(p.path) > 0 -> aim.v <- p.path.0
+	}
+	d := geo.flatDist(p.pos, aim.v)
+	before := geo.copy(p.pos)
+	body := { pos: p.pos, vy: p.vy, ground: p.ground }
+	if d > 0.25 {
+		true -> {
+			p.yaw <- geo.facing(p.pos, aim.v)
+			v := math.min(speed, d / dt)
+			world.move(ctx.w, body, sin(p.yaw) * v, cos(p.yaw) * v, dt)
+		}
+		_ -> world.move(ctx.w, body, 0, 0, dt)
+	}
+	p.vy <- body.vy
+	p.ground <- body.ground
+	clampBounds(p)
+	moved := geo.flatDist(before, p.pos)
+	if d > 1 & moved < speed * dt * 0.3 {
+		true -> p.stuck <- p.stuck + dt
+		_ -> p.stuck <- math.max(0, p.stuck - dt)
+	}
+	if p.stuck > 0.6 -> {
+		p.stuck <- 0
+		p.path <- world.path(ctx.w, p.pos, target, 700)
+	}
+	d
+}
+
+fn clampBounds(p) if b := p.bounds {
+	? -> ?
+	_ -> {
+		p.pos.x <- math.clamp(p.pos.x, b.0, b.2)
+		p.pos.z <- math.clamp(p.pos.z, b.1, b.3)
+	}
+}
+
+fn nearest(p, list) {
+	best := { q: ?, d: 100000 }
+	list |> std.each(fn(q) {
+		d := g.Vec3Distance(p.pos, q.pos)
+		if d < best.d -> {
+			best.d <- d
+			best.q <- q
+		}
+	})
+	best.q
+}
+
+fn pick(list) random.choice(list)

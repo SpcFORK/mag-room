@@ -1,0 +1,218 @@
+// import_levels.oak -- turn the source repo's scene export into game levels.
+//
+// Usage: magnolia tools/import_levels.oak EXPORT_DIR OUT_DIR N [N...]
+//   EXPORT_DIR holds scenes/levelNN.json (tools/export_bundle.py in
+//   vrchat-rec-rooms) and terrain/levelNN.json (tools/terrain_dump.py here).
+//
+// Keeps what defines a room: solid box and capsule colliders, the terrain
+// heightmap and named gameplay markers. No meshes, textures or audio.
+
+std := import('std')
+str := import('str')
+fs := import('fs')
+json := import('json')
+math := import('math')
+
+each := std.each
+contains := str.contains?
+
+ids := {
+	'4': 'dodgeball', '5': 'paddleball', '7': 'lockerroom', '8': 'charades'
+	'9': 'river', '10': 'dorm', '11': 'soccer', '12': 'homestead'
+	'13': 'karts', '14': 'quarry', '15': 'eventroom', '16': 'quest'
+	'17': 'discgolf', '18': 'discmini'
+}
+
+fn r3(x) math.round(float(x), 3)
+
+fn qmul(a, b) {
+	[
+		a.3 * b.0 + a.0 * b.3 + a.1 * b.2 - a.2 * b.1
+		a.3 * b.1 - a.0 * b.2 + a.1 * b.3 + a.2 * b.0
+		a.3 * b.2 + a.0 * b.1 - a.1 * b.0 + a.2 * b.3
+		a.3 * b.3 - a.0 * b.0 - a.1 * b.1 - a.2 * b.2
+	]
+}
+
+fn rot(q, v) {
+	c := [-q.0, -q.1, -q.2, q.3]
+	r := qmul(qmul(q, [v.0, v.1, v.2, 0]), c)
+	[r.0, r.1, r.2]
+}
+
+// world resolves (and memoises) the world transform of object i
+fn world(objs, memo, i) if memo.(i) {
+	? -> {
+		o := objs.(i)
+		pos := o.position |> std.default([0, 0, 0])
+		q := o.rotation |> std.default([0, 0, 0, 1])
+		s := o.scale |> std.default([1, 1, 1])
+		on := o.active != false
+		path := o.name
+		dyn := o.rigidbody != ? | isPickup(o)
+		parent := o.parent |> std.default(-1)
+		w := if parent >= 0 {
+			true -> {
+				p := world(objs, memo, parent)
+				r := rot(p.q, [pos.0 * p.s.0, pos.1 * p.s.1, pos.2 * p.s.2])
+				{
+					p: [p.p.0 + r.0, p.p.1 + r.1, p.p.2 + r.2]
+					q: qmul(p.q, q)
+					s: [p.s.0 * s.0, p.s.1 * s.1, p.s.2 * s.2]
+					on: on & p.on
+					path: p.path + '/' + path
+					dyn: dyn | p.dyn
+				}
+			}
+			_ -> { p: pos, q: q, s: s, on: on, path: path, dyn: dyn }
+		}
+		memo.(i) := w
+		w
+	}
+	_ -> memo.(i)
+}
+
+fn isPickup(o) if o.scripts {
+	? -> false
+	_ -> o.scripts |> std.some(fn(s) s = 'RigidbodyPickup')
+}
+
+hidden := [
+	'Invisible', 'ShadowGeo', 'Perimeter', 'TeleportRegion', 'Restriction'
+	'Blocker', 'Killzone', 'Volume', 'Trigger', 'SpawnPoint', 'Bounds'
+]
+
+fn visible?(path) !(hidden |> std.some(fn(h) contains(path, h)))
+
+fn box(w, center, size) {
+	c := rot(w.q, [center.0 * w.s.0, center.1 * w.s.1, center.2 * w.s.2])
+	h := [
+		math.abs(size.0 * w.s.0) / 2
+		math.abs(size.1 * w.s.1) / 2
+		math.abs(size.2 * w.s.2) / 2
+	]
+	[
+		r3(w.p.0 + c.0), r3(w.p.1 + c.1), r3(w.p.2 + c.2)
+		r3(h.0), r3(h.1), r3(h.2)
+		r3(w.q.0), r3(w.q.1), r3(w.q.2), r3(w.q.3)
+		if visible?(w.path) { true -> 1, _ -> 0 }
+	]
+}
+
+fn keep?(b) math.max(b.3, b.4, b.5) >= 0.15
+
+fn point(w) [r3(w.p.0), r3(w.p.1), r3(w.p.2)]
+
+fn push(marks, key, v) {
+	if marks.(key) = ? -> marks.(key) := []
+	marks.(key) << v
+}
+
+// the number that follows `prefix` in a path ('Holes/Hole7/..' -> 7)
+fn tagged(path, prefix) {
+	at := str.indexOf(path, prefix)
+	if at >= 0 {
+		true -> {
+			rest := std.slice(path, at + len(prefix))
+			fn digits(i) if rest.(i) != ? {
+				true -> if str.digit?(rest.(i)) {
+					true -> digits(i + 1)
+					_ -> std.slice(rest, 0, i)
+				}
+				_ -> rest
+			}
+			d := digits(0)
+			if d { '' -> tagged(rest, prefix), _ -> int(d) }
+		}
+		_ -> ?
+	}
+}
+
+fn mark(marks, name, w) {
+	path := w.path
+	p := point(w)
+	quest := tagged(path, '[Quest_Room')
+	if contains(path, '[Quest_SpawnRoom]') -> quest <- 0
+	encounter := tagged(path, '_EncounterSpace')
+	tee? := str.startsWith?(name, '[Tee_Marker]')
+	spawn? := contains(name, 'SpawnPoint') & !str.endsWith?(name, 'Points')
+	if {
+		quest != ? & str.startsWith?(name, 'EnemySpawnPoint') & encounter != ? &
+			!str.endsWith?(name, 'Points') ->
+			push(marks, 'enemies', [quest, encounter, p.0, p.1, p.2])
+		quest != ? & str.startsWith?(name, '[DoorTrigger]') ->
+			push(marks, 'doors', [quest, p.0, p.1, p.2])
+		quest != ? & spawn? & str.startsWith?(name, 'Player') ->
+			push(marks, 'rooms', [quest, p.0, p.1, p.2])
+		tee? -> push(marks, 'tees', [tagged(path, 'Hole'), p.0, p.1, p.2])
+		str.startsWith?(name, 'FrisbeeGoal') & !contains(name, '.') ->
+			push(marks, 'baskets', [tagged(path, 'Hole'), p.0, p.1, p.2])
+		name = 'Flag' & contains(path, 'BlueBase/[FlagTool]') -> push(marks, 'flag1', p)
+		name = 'Flag' & contains(path, 'RedBase/[FlagTool]') -> push(marks, 'flag2', p)
+		(name = 'Team1Goal' | name = 'Team2Goal') & !contains(path, 'FieldMarkings') ->
+			push(marks, str.lower(std.slice(name, 0, 1)) + std.slice(name, 1), p)
+		spawn? & str.startsWith?(name, 'Team1Sideline') -> push(marks, 'side1', p)
+		spawn? & str.startsWith?(name, 'Team2Sideline') -> push(marks, 'side2', p)
+		spawn? & str.startsWith?(name, 'Team1') -> push(marks, 'team1', p)
+		spawn? & str.startsWith?(name, 'Team2') -> push(marks, 'team2', p)
+		spawn? & str.startsWith?(name, 'PerformerSpawnPoint') -> push(marks, 'performer', p)
+		spawn? & str.startsWith?(name, 'PlayerSpawnPoint') -> push(marks, 'podium', p)
+		spawn? & quest = ? -> push(marks, 'pre', p)
+	}
+}
+
+fn convert(exportDir, outDir, n) {
+	id := ids.(n)
+	raw := fs.readFile(exportDir + '/scenes/level' + n + '.json')
+	if raw = ? -> std.println('missing scene ' + n)
+	scene := json.parse(raw)
+	objs := scene.objects
+	memo := {}
+	boxes := []
+	marks := {}
+	objs |> each(fn(o, i) {
+		w := world(objs, memo, i)
+		if w.on -> {
+			mark(marks, o.name, w)
+			if !w.dyn -> {
+				if c := o.boxcollider {
+					? -> ?
+					_ -> if !c.is_trigger -> {
+						b := box(w, c.center, c.size)
+						if keep?(b) -> boxes << b
+					}
+				}
+				if c := o.capsulecollider {
+					? -> ?
+					_ -> if !c.is_trigger -> {
+						d := c.radius * 2
+						size := if c.direction {
+							0 -> [c.height, d, d]
+							2 -> [d, d, c.height]
+							_ -> [d, c.height, d]
+						}
+						b := box(w, c.center, size)
+						if keep?(b) -> boxes << b
+					}
+				}
+			}
+		}
+	})
+
+	terrain := fs.readFile(exportDir + '/terrain/level' + n + '.json')
+	out := {
+		id: id
+		name: if scene.display_name { ? -> id, _ -> scene.display_name }
+		source: 'level' + n
+		marks: marks
+		terrain: if terrain { ? -> ?, _ -> json.parse(terrain) }
+		boxes: boxes
+	}
+	fs.writeFile(outDir + '/' + id + '.json', json.serialize(out))
+	std.println(id, len(boxes), 'boxes', keys(marks))
+}
+
+a := args()
+exportDir := a.2
+outDir := a.3
+std.slice(a, 4) |> each(fn(n) convert(exportDir, outDir, n))

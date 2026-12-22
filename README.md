@@ -1,0 +1,71 @@
+# mag-room
+
+The 2017 Rec Room activities, ported to [Magnolia](https://github.com/SpcFORK/magnolia).
+This is a fan recreation, not affiliated with Rec Room Inc. / Against Gravity.
+
+The room layouts and rules follow
+[vrchat-rec-rooms](https://github.com/SpcFORK/vrchat-rec-rooms)
+(branch `arena/752ec7ec-vrchat-rec-rooms`). All visuals and sounds are drawn or
+synthesised by this code; no original meshes, textures or audio are included.
+`data/levels` holds collision boxes, terrain heights and gameplay markers
+derived from the original build.
+
+## Rooms
+
+Locker Room (hub), Dorm, Dodgeball, Paddleball, Shield Soccer, Paintball
+(River, Homestead, Quarry), Disc Golf, Disc Golf Mini, 3D Charades, Epic Quest,
+Event Room and the Kart Track prototype.
+
+## Run it
+
+Magnolia must be built from
+[PR #8](https://github.com/SpcFORK/magnolia/pull/8), branch
+`arena/13fb0762-magnolia` (tested at `c9b221f`). At the time of writing, `main`
+could not load the standard library.
+
+```sh
+git clone -b arena/13fb0762-magnolia https://github.com/SpcFORK/magnolia
+(cd magnolia && go build -o magnolia .)
+
+export MAGNOLIA=$PWD/magnolia/magnolia
+cd mag-room
+./scripts/build.sh              # writes web/app.js
+$MAGNOLIA server.oak 8080       # then open http://localhost:8080
+```
+
+Solo play runs entirely in the browser, with bots. Tick **Online** to share
+rooms through the server.
+
+## Controls
+
+| Input | Action |
+|---|---|
+| WASD, Shift, Space | move, sprint, jump |
+| mouse (click to capture, or drag) / left and right arrows | look |
+| left click | throw, shoot, swing or draw (hold to charge a throw) |
+| E / right click | interact |
+| Enter, J, T, M, B, X | start, join, switch team, mode, bots, stop |
+| G, K | charades: got it, skip |
+| R, Q | respawn, menu |
+
+## Layout
+
+- `src/sim.oak`, `src/games/` – game rules, shared by browser and server
+- `src/world.oak`, `src/geo.oak` – collision, movement, pathing
+- `src/client/` – WebGL renderer, input, HUD
+- `server.oak` – static files and `POST /api/sync`
+- `tools/` – level extraction (`terrain_dump.py` needs UnityPy; the rest is Magnolia)
+- `test/sim.test.oak` – headless bot matches on the real level data
+
+```sh
+$MAGNOLIA test/sim.test.oak               # all rooms, about 40 s
+$MAGNOLIA test/sim.test.oak dodgeball     # one room
+```
+
+## Limits
+
+- Desktop keyboard and mouse only; no VR or touch controls.
+- Online play uses HTTP polling, and the server trusts client movement.
+- Rooms are built from collision shapes, so they look plainer than the originals
+  (for example, trees are bare trunks).
+- The Kart Track is a walkable prototype with no karts.

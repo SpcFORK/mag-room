@@ -1,0 +1,67 @@
+// ui.oak -- small DOM and WebAudio helpers for the HUD.
+
+std := import('std')
+
+fn byId(id) document.getElementById(id)
+
+// text sets an element's text only when it changed
+cache := {}
+fn text(id, value) if cache.(id) != value -> {
+	cache.(id) := value
+	byId(id).textContent <- value
+}
+
+fn show(id, visible?) byId(id).style.display <- if visible? { true -> '', _ -> 'none' }
+
+fn element(tag, className, content) {
+	el := document.createElement(tag)
+	el.className <- className
+	el.textContent <- content
+	el
+}
+
+fn button(parent, label, onClick) {
+	el := element('button', '', label)
+	el.addEventListener('click', fn(e) {
+		el.blur()
+		onClick()
+	})
+	parent.appendChild(el)
+	el
+}
+
+// synthesised cues; the original Rec Room audio is not redistributed
+sound := { context: ? }
+Tones := {
+	throw: [220, 0.08, 'triangle']
+	hit: [130, 0.2, 'sawtooth']
+	bounce: [320, 0.04, 'sine']
+	pickup: [520, 0.05, 'sine']
+	paddle: [260, 0.07, 'square']
+	goal: [660, 0.35, 'triangle']
+	shot: [180, 0.05, 'square']
+}
+
+// browsers only allow audio after a user gesture
+fn unlockAudio() if sound.context = ? & window.AudioContext != ? ->
+	sound.context <- Reflect.construct(window.AudioContext, [])
+
+fn beep(name, volume) if ac := sound.context {
+	? -> ?
+	_ -> if tone := Tones.(name) {
+		? -> ?
+		_ -> {
+			[pitch, seconds, wave] := tone
+			osc := ac.createOscillator()
+			gain := ac.createGain()
+			osc.type <- wave
+			osc.frequency.value <- pitch
+			gain.gain.setValueAtTime(volume, ac.currentTime)
+			gain.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + seconds)
+			osc.connect(gain)
+			gain.connect(ac.destination)
+			osc.start()
+			osc.stop(ac.currentTime + seconds)
+		}
+	}
+}

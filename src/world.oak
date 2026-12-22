@@ -1,0 +1,407 @@
+// world.oak -- static collision for one room: oriented boxes plus terrain.
+//
+// Built on gui-3dmath: each box keeps its local AABB3 and rotated axes, so
+// sphere pushout and ray tests run in box space with the library primitives.
+
+std := import('std')
+math := import('math')
+g := import('gui-3dmath')
+geo := import('./geo')
+
+Vec3 := g.Vec3
+
+Cell := 4
+BigSpan := 10 // boxes covering more cells than this go on a shared list
+Radius := 0.3 // player capsule radius
+StepUp := 0.45 // ledges up to this height are walked over
+NoGround := -10000
+
+fn cellOf(v) math.floor(v / Cell)
+fn cellKey(ix, iz) (ix + 2000) * 8000 + iz + 2000
+
+// b is [centre x3, half extents x3, quaternion x4, visible]
+fn makeBox(b) {
+	[cx, cy, cz, hx, hy, hz, qx, qy, qz, qw, shown] := b
+	q := g.Quat(qx, qy, qz, qw)
+	ax := g.QuatRotateVector(q, Vec3(1, 0, 0))
+	ay := g.QuatRotateVector(q, Vec3(0, 1, 0))
+	az := g.QuatRotateVector(q, Vec3(0, 0, 1))
+	{
+		c: Vec3(cx, cy, cz)
+		h: Vec3(hx, hy, hz)
+		local: g.AABB3(-hx, -hy, -hz, hx, hy, hz)
+		ax: ax
+		ay: ay
+		az: az
+		ex: math.abs(ax.x) * hx + math.abs(ay.x) * hy + math.abs(az.x) * hz
+		ey: math.abs(ax.y) * hx + math.abs(ay.y) * hy + math.abs(az.y) * hz
+		ez: math.abs(ax.z) * hx + math.abs(ay.z) * hy + math.abs(az.z) * hz
+		visible: shown = 1
+	}
+}
+
+fn insert(w, box) {
+	x0 := cellOf(box.c.x - box.ex)
+	x1 := cellOf(box.c.x + box.ex)
+	z0 := cellOf(box.c.z - box.ez)
+	z1 := cellOf(box.c.z + box.ez)
+	if (x1 - x0 + 1) * (z1 - z0 + 1) > BigSpan {
+		true -> w.big << box
+		_ -> {
+			fn column(ix) if ix <= x1 -> {
+				fn row(iz) if iz <= z1 -> {
+					k := cellKey(ix, iz)
+					if w.cells.(k) = ? -> w.cells.(k) := []
+					w.cells.(k) << box
+					row(iz + 1)
+				}
+				row(z0)
+				column(ix + 1)
+			}
+			column(x0)
+		}
+	}
+}
+
+// build turns level data into a world. floor is a safety plane for rooms whose
+// original floor was a mesh rather than a box.
+fn build(level, floor) {
+	w := { boxes: [], cells: {}, big: [], terrain: level.terrain, floor: floor }
+	level.boxes |> std.each(fn(b) {
+		box := makeBox(b)
+		w.boxes << box
+		insert(w, box)
+	})
+	w
+}
+
+// addBox adds a procedural box [cx, cy, cz, hx, hy, hz] (used for shells)
+fn addBox(w, b, visible?) {
+	shown := if visible? { true -> 1, _ -> 0 }
+	box := makeBox(std.append(std.clone(b), [0, 0, 0, 1, shown]))
+	w.boxes << box
+	insert(w, box)
+}
+
+fn terrainAt(w, x, z) if t := w.terrain {
+	? -> NoGround
+	_ -> {
+		fx := (x - t.x) / t.cell
+		fz := (z - t.z) / t.cell
+		if fx < 0 | fz < 0 | fx >= t.n - 1 | fz >= t.n - 1 {
+			true -> NoGround
+			_ -> {
+				i := int(fx)
+				j := int(fz)
+				u := fx - i
+				v := fz - j
+				h00 := t.h.(j * t.n + i)
+				h10 := t.h.(j * t.n + i + 1)
+				h01 := t.h.((j + 1) * t.n + i)
+				h11 := t.h.((j + 1) * t.n + i + 1)
+				(h00 * (1 - u) + h10 * u) * (1 - v) + (h01 * (1 - u) + h11 * u) * v
+			}
+		}
+	}
+}
+
+fn toLocal(box, p) {
+	d := g.Vec3Sub(p, box.c)
+	Vec3(g.Vec3Dot(d, box.ax), g.Vec3Dot(d, box.ay), g.Vec3Dot(d, box.az))
+}
+
+fn toWorldDir(box, v) g.Vec3Add(
+	g.Vec3Add(g.Vec3Scale(box.ax, v.x), g.Vec3Scale(box.ay, v.y))
+	g.Vec3Scale(box.az, v.z)
+)
+
+// pushVector returns how to move a sphere out of a box, or ? if clear
+fn pushVector(box, p, r) if {
+	math.abs(p.x - box.c.x) > box.ex + r -> ?
+	math.abs(p.z - box.c.z) > box.ez + r -> ?
+	math.abs(p.y - box.c.y) > box.ey + r -> ?
+	_ -> {
+		l := toLocal(box, p)
+		d := g.Vec3Sub(l, g.aabb3ClosestPoint(box.local, l))
+		n := g.Vec3Length(d)
+		if {
+			n >= r -> ?
+			n > 0.0001 -> toWorldDir(box, g.Vec3Scale(d, (r - n) / n))
+			_ -> {
+				// centre is inside: leave through the nearest face
+				px := box.h.x - math.abs(l.x)
+				py := box.h.y - math.abs(l.y)
+				pz := box.h.z - math.abs(l.z)
+				toWorldDir(box, if {
+					px <= py & px <= pz -> Vec3(math.sign(l.x) * (px + r), 0, 0)
+					py <= pz -> Vec3(0, math.sign(l.y) * (py + r), 0)
+					_ -> Vec3(0, 0, math.sign(l.z) * (pz + r))
+				})
+			}
+		}
+	}
+}
+
+fn eachNear(w, x, z, r, f) {
+	x0 := cellOf(x - r)
+	x1 := cellOf(x + r)
+	z0 := cellOf(z - r)
+	z1 := cellOf(z + r)
+	fn column(ix) if ix <= x1 -> {
+		fn row(iz) if iz <= z1 -> {
+			if list := w.cells.(cellKey(ix, iz)) {
+				? -> ?
+				_ -> list |> std.each(f)
+			}
+			row(iz + 1)
+		}
+		row(z0)
+		column(ix + 1)
+	}
+	column(x0)
+	w.big |> std.each(f)
+}
+
+// pushSphere moves p out of all geometry (mutating it) and returns the unit
+// normal of the deepest contact, or ? if nothing was touched.
+fn pushSphere(w, p, r) {
+	state := { n: ?, depth: 0 }
+	eachNear(w, p.x, p.z, r, fn(box) if push := pushVector(box, p, r) {
+		? -> ?
+		_ -> {
+			depth := g.Vec3Length(push)
+			p.x <- p.x + push.x
+			p.y <- p.y + push.y
+			p.z <- p.z + push.z
+			if depth > state.depth -> {
+				state.depth <- depth
+				state.n <- g.Vec3Normalize(push)
+			}
+		}
+	})
+	ground := terrainAt(w, p.x, p.z)
+	if ground < w.floor -> ground <- w.floor
+	if p.y - r < ground -> {
+		p.y <- ground + r
+		state.n <- Vec3(0, 1, 0)
+	}
+	state.n
+}
+
+fn overlaps?(w, p, r) {
+	found := { hit: false }
+	eachNear(w, p.x, p.z, r, fn(box) if !found.hit -> {
+		if pushVector(box, p, r) != ? -> found.hit <- true
+	})
+	found.hit
+}
+
+// rayBox returns the distance to a box along a ray, or ? on a miss. Boxes that
+// contain the origin are ignored.
+fn rayBox(box, origin, dir) {
+	o := toLocal(box, origin)
+	d := Vec3(g.Vec3Dot(dir, box.ax), g.Vec3Dot(dir, box.ay), g.Vec3Dot(dir, box.az))
+	hit := g.rayAABB3Intersect(o, d, box.local)
+	if {
+		!hit.hit -> ?
+		hit.tmin < 0 -> ?
+		_ -> hit.tmin
+	}
+}
+
+// floorAt is the highest surface at or below y in the column (x, z)
+fn floorAt(w, x, y, z) {
+	best := { y: w.floor }
+	ground := terrainAt(w, x, z)
+	if ground > best.y & ground <= y + 0.3 -> best.y <- ground
+	origin := Vec3(x, y, z)
+	down := Vec3(0, -1, 0)
+	eachNear(w, x, z, 0, fn(box) if math.abs(x - box.c.x) <= box.ex &
+		math.abs(z - box.c.z) <= box.ez & box.c.y - box.ey < y -> {
+		if t := rayBox(box, origin, down) {
+			? -> ?
+			_ -> if y - t > best.y -> best.y <- y - t
+		}
+	})
+	best.y
+}
+
+// raycast returns the distance to the first surface, or max
+fn raycast(w, origin, dir, max) {
+	best := { t: max }
+	seen := {}
+	fn test(box) if t := rayBox(box, origin, dir) {
+		? -> ?
+		_ -> if t < best.t -> best.t <- t
+	}
+	w.big |> std.each(test)
+	fn march(s) if s <= max & s < best.t + Cell -> {
+		x := origin.x + dir.x * s
+		z := origin.z + dir.z * s
+		k := cellKey(cellOf(x), cellOf(z))
+		if seen.(k) = ? -> {
+			seen.(k) := true
+			if list := w.cells.(k) {
+				? -> ?
+				_ -> list |> std.each(test)
+			}
+		}
+		if origin.y + dir.y * s < terrainAt(w, x, z) & s < best.t -> best.t <- s
+		march(s + 0.75)
+	}
+	march(0)
+	best.t
+}
+
+fn visible?(w, a, b) {
+	d := g.Vec3Sub(b, a)
+	n := g.Vec3Length(d)
+	raycast(w, a, g.Vec3Normalize(d), n) >= n - 0.05
+}
+
+// move walks a body { pos (feet), vy, ground } by a horizontal velocity, with
+// gravity. Two spheres cover the torso above step height; feet snap to floors.
+fn move(w, body, vx, vz, dt) {
+	p := body.pos
+	steps := 1 + int(math.hypot(0, 0, vx * dt, vz * dt) / 0.2)
+	h := dt / steps
+	fn slide(i) if i < steps -> {
+		p.x <- p.x + vx * h
+		p.z <- p.z + vz * h
+		[StepUp + Radius, 1.35] |> std.each(fn(height) {
+			c := Vec3(p.x, p.y + height, p.z)
+			eachNear(w, c.x, c.z, Radius, fn(box) if push := pushVector(box, c, Radius) {
+				? -> ?
+				_ -> if math.abs(push.y) <= math.hypot(0, 0, push.x, push.z) * 2 -> {
+					c.x <- c.x + push.x
+					c.z <- c.z + push.z
+				}
+			})
+			p.x <- c.x
+			p.z <- c.z
+		})
+		slide(i + 1)
+	}
+	slide(0)
+
+	body.vy <- body.vy - 14 * dt
+	if body.vy < -30 -> body.vy <- -30
+	ny := p.y + body.vy * dt
+	floor := floorAt(w, p.x, math.max(p.y, ny) + StepUp, p.z)
+	snap := body.ground & body.vy <= 0 & p.y - floor < StepUp
+	if {
+		body.vy <= 0 & (ny <= floor | snap) -> {
+			p.y <- floor
+			body.vy <- 0
+			body.ground <- true
+		}
+		_ -> {
+			p.y <- ny
+			body.ground <- false
+		}
+	}
+}
+
+// ---- navigation for bots ------------------------------------------------
+
+Grid := 1.5
+
+fn heapPush(heap, item) {
+	heap << item
+	fn rise(i) if i > 0 -> {
+		parent := int((i - 1) / 2)
+		if heap.(parent).f > heap.(i).f -> {
+			tmp := heap.(parent)
+			heap.(parent) := heap.(i)
+			heap.(i) := tmp
+			rise(parent)
+		}
+	}
+	rise(len(heap) - 1)
+}
+
+// heapPop removes the smallest item; returns [item, remaining heap]
+fn heapPop(heap) {
+	top := heap.0
+	n := len(heap) - 1
+	last := heap.(n)
+	rest := std.slice(heap, 0, n)
+	if n > 0 -> {
+		rest.0 := last
+		fn sink(i) {
+			l := i * 2 + 1
+			r := l + 1
+			m := { i: i }
+			if l < n -> if rest.(l).f < rest.(m.i).f -> m.i <- l
+			if r < n -> if rest.(r).f < rest.(m.i).f -> m.i <- r
+			if m.i != i -> {
+				tmp := rest.(i)
+				rest.(i) := rest.(m.i)
+				rest.(m.i) := tmp
+				sink(m.i)
+			}
+		}
+		sink(0)
+	}
+	[top, rest]
+}
+
+// path runs A* over a coarse grid and returns waypoints from start to goal.
+// If the goal is out of reach it leads to the closest point explored.
+fn path(w, start, goal, limit) {
+	gx := math.round(goal.x / Grid)
+	gz := math.round(goal.z / Grid)
+	sx := math.round(start.x / Grid)
+	sz := math.round(start.z / Grid)
+	fn guess(ix, iz) math.hypot(ix, iz, gx, gz)
+	first := { x: sx, z: sz, y: start.y, cost: 0, f: guess(sx, sz), from: ? }
+	seen := {}
+	seen.(cellKey(sx, sz)) := 0
+	best := { node: first, h: guess(sx, sz) }
+	dirs := [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]
+
+	fn search(heap, count) if len(heap) > 0 & count < limit -> {
+		[node, rest] := heapPop(heap)
+		open := { heap: rest }
+		h := guess(node.x, node.z)
+		if h < best.h -> {
+			best.node <- node
+			best.h <- h
+		}
+		if h >= 1 -> {
+			dirs |> std.each(fn(d) {
+				[dx, dz] := d
+				ix := node.x + dx
+				iz := node.z + dz
+				cost := node.cost + if dx != 0 & dz != 0 { true -> 1.41, _ -> 1 }
+				k := cellKey(ix, iz)
+				if seen.(k) = ? | seen.(k) > cost -> {
+					x := ix * Grid
+					z := iz * Grid
+					y := floorAt(w, x, node.y + 0.9, z)
+					if y > node.y - 2.5 & !overlaps?(w, Vec3(x, y + 1, z), 0.45) -> {
+						seen.(k) := cost
+						heapPush(open.heap, {
+							x: ix
+							z: iz
+							y: y
+							cost: cost
+							f: cost + guess(ix, iz)
+							from: node
+						})
+					}
+				}
+			})
+			search(open.heap, count + 1)
+		}
+	}
+	search([first], 0)
+
+	fn unwind(node, out) if node.from {
+		? -> out
+		_ -> unwind(node.from, out << Vec3(node.x * Grid, node.y, node.z * Grid))
+	}
+	points := std.reverse(unwind(best.node, []))
+	if best.h < 1 -> points << geo.copy(goal)
+	points
+}

@@ -1,0 +1,629 @@
+// main.oak -- the browser client: first-person controls, rendering, HUD, solo
+// play (sim.oak runs here) and online play (sim.oak runs in server.oak).
+//
+// Build: magnolia build --web --entry src/client/main.oak --output web/app.js
+
+std := import('std')
+math := import('math')
+json := import('json')
+g := import('gui-3dmath')
+input := import('gui-input')
+geo := import('../geo')
+world := import('../world')
+kit := import('../kit')
+sim := import('../sim')
+rooms := import('../rooms')
+gl := import('./gl')
+shapes := import('./shapes')
+ui := import('./ui')
+
+Vec3 := g.Vec3
+
+WalkSpeed := 4.2
+SprintSpeed := 6.5
+JumpSpeed := 5
+SyncEvery := 0.08
+Sensitivity := 0.0024
+ChargeSeconds := 1
+
+canvas := ui.byId('view')
+renderer := gl.init(canvas)
+
+app := {
+	ctx: ?
+	s: ?
+	pid: 'me'
+	online: false
+	body: { pos: Vec3(0, 0, 0), vy: 0, ground: true }
+	yaw: 0
+	pitch: 0
+	warp: -1
+	down: {}
+	charge: 0
+	firing: false
+	drag: 0
+	line: 0
+	ink: 0
+	last: 0
+	sync: 0
+	syncing: false
+	queue: []
+	seen: 0
+	feed: []
+	shots: []
+	labels: []
+	portals: []
+	generation: 0
+	menu: true
+}
+
+fn seconds() performance.now() / 1000
+
+fn me() if s := app.s {
+	? -> ?
+	_ -> s.players.(app.pid)
+}
+
+fn send(action) if app.ctx != ? & me() != ? -> if app.online {
+	true -> app.queue << action
+	_ -> sim.act(app.ctx, app.s, app.pid, action)
+}
+
+fn name() {
+	typed := string(ui.byId('name').value)
+	if typed { '' -> 'Player', _ -> typed }
+}
+
+// ---- rooms ---------------------------------------------------------------
+
+// portals are placed on open floor around the hub spawn
+fn placePortals(ctx) if ctx.id {
+	'lockerroom' -> {
+		o := ctx.origin
+		spots := []
+		fn open?(p) {
+			floor := world.floorAt(ctx.w, p.x, o.y + 1, p.z)
+			math.abs(floor - o.y) < 0.3 & !world.overlaps?(ctx.w, geo.up(p, 1), 0.6) &
+				world.visible?(ctx.w, geo.up(o, 1), geo.up(p, 1))
+		}
+		fn ring(radius) if radius <= 16 -> {
+			std.range(24) |> std.each(fn(i) {
+				a := ctx.yaw + i * 0.2618
+				p := Vec3(o.x + sin(a) * radius, o.y, o.z + cos(a) * radius)
+				clear? := !(spots |> std.some(fn(q) geo.flatDist(p, q) < 2.3))
+				if clear? -> if open?(p) -> spots << p
+			})
+			ring(radius + 0.8)
+		}
+		ring(3)
+		others := rooms.list |> std.filter(fn(r) r.id != 'lockerroom')
+		std.range(math.min(len(spots), len(others))) |> std.map(fn(i) {
+			{ pos: spots.(i), room: others.(i) }
+		})
+	}
+	_ -> []
+}
+
+fn enter(ctx, online?) {
+	app.ctx <- ctx
+	app.online <- online?
+	app.warp <- -1
+	app.queue <- []
+	app.feed <- []
+	app.shots <- []
+	app.charge <- 0
+	app.firing <- false
+	app.seen <- 0
+	app.body <- { pos: geo.copy(ctx.origin), vy: 0, ground: true }
+	app.yaw <- ctx.yaw
+	app.pitch <- 0
+	app.portals <- placePortals(ctx)
+	gl.setScene(renderer, shapes.room(ctx))
+	if online? {
+		true -> {
+			app.pid <- ''
+			app.s <- ?
+		}
+		_ -> {
+			s := sim.create(ctx)
+			s.useBots <- true
+			app.pid <- 'me'
+			app.s <- s
+			sim.addPlayer(ctx, s, 'me', name(), false)
+		}
+	}
+	ui.text('title', ctx.room.title)
+	ui.text('hint', ctx.game.help)
+	ui.show('loading', false)
+}
+
+fn loadRoom(id) if rooms.find(id) != ? -> {
+	app.generation <- app.generation + 1
+	generation := app.generation
+	online? := ui.byId('online').checked
+	app.ctx <- ?
+	app.s <- ?
+	ui.show('loading', true)
+	location.hash <- id
+	with fetch('levels/' + id).then(fn(res) res.json()).then() fn(level) {
+		if generation = app.generation -> enter(sim.load(id, level), online?)
+	}
+}
+
+// ---- events and network --------------------------------------------------
+
+fn say(line) {
+	app.feed << { text: line, until: seconds() + 6 }
+	if len(app.feed) > 5 -> app.feed <- std.slice(app.feed, len(app.feed) - 5)
+}
+
+fn drainEvents() {
+	s := app.s
+	s.events |> std.each(fn(e) if e.n > app.seen -> {
+		app.seen <- e.n
+		if e.type {
+			'msg' -> say(e.text)
+			'sound' -> ui.beep(e.name, 0.08)
+			'shot' -> {
+				app.shots << { a: e.a, b: e.b, team: e.team, until: seconds() + 0.09 }
+				ui.beep('shot', if e.by { app.pid -> 0.08, _ -> 0.025 })
+			}
+		}
+	})
+}
+
+fn adopt(player) if player.warp != app.warp -> {
+	app.warp <- player.warp
+	app.body.pos <- geo.copy(player.pos)
+	app.body.vy <- 0
+	app.yaw <- player.yaw
+}
+
+fn receive(data) {
+	first? := app.s = ?
+	app.pid <- data.pid
+	app.s <- data.state
+	if first? -> app.seen <- math.max(0, data.state.seq - 3)
+	if player := me() {
+		? -> ?
+		_ -> adopt(player)
+	}
+}
+
+fn synchronise() {
+	app.syncing <- true
+	generation := app.generation
+	body := json.serialize({
+		room: app.ctx.id
+		pid: app.pid
+		name: name()
+		pos: app.body.pos
+		yaw: app.yaw
+		pitch: app.pitch
+		warp: app.warp
+		actions: app.queue
+	})
+	app.queue <- []
+	fn done(data) {
+		app.syncing <- false
+		if generation = app.generation & data != ? -> receive(data)
+	}
+	fn failed(err) {
+		app.syncing <- false
+		if generation = app.generation -> ui.text('status', 'Cannot reach the server')
+	}
+	request := fetch('api/sync', { method: 'POST', body: body })
+	request.then(fn(res) res.json()).then(done, failed)
+}
+
+// ---- simulation per frame ------------------------------------------------
+
+fn pressed(a, b) app.down.(string(a)) = true | app.down.(string(b)) = true
+
+fn movePlayer(player, dt) {
+	ahead := if pressed(input.VK_W, input.VK_UP) { true -> 1, _ -> 0 } -
+		if pressed(input.VK_S, input.VK_DOWN) { true -> 1, _ -> 0 }
+	side := if pressed(input.VK_D, input.VK_D) { true -> 1, _ -> 0 } -
+		if pressed(input.VK_A, input.VK_A) { true -> 1, _ -> 0 }
+	if pressed(input.VK_LEFT, input.VK_LEFT) -> app.yaw <- app.yaw - 2.4 * dt
+	if pressed(input.VK_RIGHT, input.VK_RIGHT) -> app.yaw <- app.yaw + 2.4 * dt
+	speed := if pressed(input.VK_SHIFT, input.VK_SHIFT) { true -> SprintSpeed, _ -> WalkSpeed }
+	if ahead != 0 & side != 0 -> speed <- speed * 0.707
+	s := sin(app.yaw)
+	c := cos(app.yaw)
+	if pressed(input.VK_SPACE, input.VK_SPACE) & app.body.ground -> {
+		app.body.vy <- JumpSpeed
+		app.body.ground <- false
+	}
+	world.move(
+		app.ctx.w
+		app.body
+		(s * ahead + c * side) * speed
+		(c * ahead - s * side) * speed
+		dt
+	)
+	player.pos <- app.body.pos
+	player.yaw <- app.yaw
+	player.pitch <- app.pitch
+	kit.clampBounds(player)
+	if app.body.pos.y < app.ctx.w.floor - 2 | app.body.pos.y < -60 -> respawn()
+}
+
+fn respawn() {
+	app.body.pos <- geo.copy(app.ctx.origin)
+	app.body.vy <- 0
+}
+
+fn eye() geo.up(app.body.pos, kit.Eye)
+
+fn look() geo.forward(app.yaw, app.pitch)
+
+fn fire(power) send({ type: 'primary', dir: look(), power: power })
+
+fn holding(now) {
+	game := app.ctx.game
+	if app.firing & game.auto = true -> fire(1)
+	if app.firing & game.draws = true & now - app.ink > 0.05 -> {
+		app.ink <- now
+		send({ type: 'ink', pos: g.Vec3Add(eye(), g.Vec3Scale(look(), 1.6)), line: app.line })
+	}
+}
+
+fn checkPortals() app.portals |> std.each(fn(portal) if app.ctx != ? &
+	geo.flatDist(app.body.pos, portal.pos) < 0.7 -> loadRoom(portal.room.id))
+
+// ---- drawing -------------------------------------------------------------
+
+fn color(t) shapes.TeamColors.(t)
+
+fn scene(now) {
+	out := []
+	s := app.s
+	labels := []
+	if s != ? -> {
+		kit.players(s) |> std.each(fn(p) if p.id != app.pid -> {
+			shapes.avatar(out, p)
+			labels << [geo.up(p.pos, 2.05), p.name]
+		})
+		s.balls |> std.each(fn(b) shapes.sphere(out, b.pos, b.r, if b.kind {
+			'soccer' -> [0.95, 0.95, 0.95]
+			'paddle' -> [0.95, 0.95, 0.3]
+			'basket' -> [0.95, 0.5, 0.15]
+			_ -> [0.85, 0.2, 0.25]
+		}))
+		if flags := s.data.flags {
+			? -> ?
+			_ -> if s.mode = 0 -> flags |> std.each(fn(f) {
+				p := f.pos
+				shapes.cylinder(out, Vec3(p.x, p.y + 0.9, p.z), 0.04, 1.8, [0.8, 0.8, 0.8])
+				shapes.box(out, Vec3(p.x + 0.35, p.y + 1.55, p.z), 0.32, 0.22, 0.02, color(f.team))
+				labels << [geo.up(p, 2.2), if f.team { 1 -> 'BLUE FLAG', _ -> 'RED FLAG' }]
+			})
+		}
+		if star := s.data.star {
+			? -> ?
+			_ -> if star.visible -> {
+				r := 0.35 + 0.05 * sin(now * 5)
+				shapes.box(out, star.pos, r, 0.08, 0.08, [1, 0.85, 0.2])
+				shapes.box(out, star.pos, 0.08, r, 0.08, [1, 0.85, 0.2])
+				shapes.box(out, star.pos, 0.08, 0.08, r, [1, 0.85, 0.2])
+			}
+		}
+		if discs := s.data.discs {
+			? -> ?
+			_ -> keys(discs) |> std.each(fn(k) {
+				d := discs.(k)
+				mine? := d.owner = app.pid
+				if !d.done -> {
+					shapes.cylinder(out, d.pos, 0.18, 0.05, if mine? {
+						true -> [1, 0.45, 0.1]
+						_ -> [0.6, 0.3, 0.8]
+					})
+					if mine? -> labels << [geo.up(d.pos, 0.6), 'your disc']
+				}
+			})
+		}
+		if s.data.holes != ? & s.phase = kit.Running -> {
+			basket := s.data.holes.(s.data.hole).basket
+			labels << [geo.up(basket, 2.3), 'HOLE ' + string(s.data.holes.(s.data.hole).n)]
+		}
+		if enemies := s.data.enemies {
+			? -> ?
+			_ -> enemies |> std.each(fn(e) {
+				p := e.pos
+				bob := sin(now * 4 + e.id) * 0.08
+				shapes.sphere(out, Vec3(p.x, p.y + 0.75 + bob, p.z), 0.5, [0.45, 0.2, 0.6])
+				shapes.sphere(out, Vec3(p.x, p.y + 1.35 + bob, p.z), 0.26, [0.55, 0.85, 0.3])
+				yaw := geo.facing(p, app.body.pos)
+				shapes.part(out, p, yaw, -0.1, 1.4 + bob, 0.24, 0.05, 0.05, 0.03, [1, 0.2, 0.1])
+				shapes.part(out, p, yaw, 0.1, 1.4 + bob, 0.24, 0.05, 0.05, 0.03, [1, 0.2, 0.1])
+				labels << [geo.up(p, 1.9), std.range(e.hp) |> std.reduce('', fn(acc, _) acc + '|')]
+			})
+		}
+		if s.data.open = true -> {
+			door := s.data.door
+			shapes.box(out, geo.up(door, 1.1), 0.5, 1.1, 0.5, [0.3, 0.95, 0.85])
+			labels << [geo.up(door, 2.5), 'DOOR']
+		}
+		if strokes := s.data.strokes {
+			? -> ?
+			_ -> strokes |> std.each(fn(point, i) {
+				prev := strokes.(i - 1)
+				if prev != ? & prev.l = point.l {
+					true -> shapes.beam(out, prev.p, point.p, 0.015, [0.2, 0.95, 0.95])
+					_ -> shapes.box(out, point.p, 0.02, 0.02, 0.02, [0.2, 0.95, 0.95])
+				}
+			})
+		}
+		app.shots <- app.shots |> std.filter(fn(shot) shot.until > now)
+		app.shots |> std.each(fn(shot) shapes.beam(out, shot.a, shot.b, 0.018, color(shot.team)))
+	}
+	app.portals |> std.each(fn(portal) {
+		p := portal.pos
+		pulse := 0.5 + 0.08 * sin(now * 3 + p.x)
+		shapes.cylinder(out, geo.up(p, 0.03), pulse, 0.05, [0.25, 0.85, 1])
+		shapes.cylinder(out, geo.up(p, 1.1), 0.04, 2.2, [0.25, 0.85, 1])
+		if geo.flatDist(p, app.body.pos) < 9 -> labels << [geo.up(p, 2.4), portal.room.title]
+	})
+	{ vertices: out, labels: labels }
+}
+
+fn drawLabels(cam, labels) {
+	layer := ui.byId('labels')
+	width := canvas.clientWidth
+	height := canvas.clientHeight
+	shown := { n: 0 }
+	labels |> std.each(fn(label) {
+		[pos, content] := label
+		if at := gl.project(cam, pos) {
+			? -> ?
+			_ -> {
+				[x, y] := at
+				if app.labels.(shown.n) = ? -> {
+					el := ui.element('span', '', '')
+					layer.appendChild(el)
+					app.labels << el
+				}
+				el := app.labels.(shown.n)
+				el.textContent <- content
+				el.style.display <- ''
+				el.style.transform <- 'translate(-50%, -100%) translate(' +
+					string(int(x * width)) + 'px, ' + string(int(y * height)) + 'px)'
+				shown.n <- shown.n + 1
+			}
+		}
+	})
+	fn hide(i) if i < len(app.labels) -> {
+		app.labels.(i).style.display <- 'none'
+		hide(i + 1)
+	}
+	hide(shown.n)
+}
+
+fn hud(now) {
+	app.feed <- app.feed |> std.filter(fn(line) line.until > now)
+	ui.text('feed', app.feed |> std.map(fn(line) line.text) |>
+		std.reduce('', fn(acc, line) acc + line + '\n'))
+	s := app.s
+	player := me()
+	game := app.ctx.game
+	casual? := game.casual = true
+	ui.show('actions', !casual? & player != ?)
+	if s != ? & player != ? -> {
+		running? := s.phase = kit.Running
+		ui.text('status', (if app.online { true -> 'ONLINE  ', _ -> '' }) + game.status(s, player))
+		ui.text('score', if {
+			casual? | game.name = 'Disc Golf' -> ''
+			s.phase = kit.Lobby -> ''
+			game.coop = true -> 'Rooms cleared ' + string(s.score.1)
+			_ -> 'Team 1  ' + string(s.score.1) + ' : ' + string(s.score.2) + '  Team 2'
+		})
+		ui.text('center', if s.phase {
+			1 -> string(math.max(1, int(s.timer) + 1))
+			3 -> s.msg
+			_ -> if player.out & running? { true -> 'OUT', _ -> '' }
+		})
+		ui.text('lobby', if {
+			casual? -> ''
+			running? -> ''
+			player.team = 0 -> 'Press Enter to start (J to join a team first)'
+			_ -> 'Team ' + string(player.team) + '. Press Enter to start' +
+				if len(game.modes) > 0 { true -> '  |  ' + game.modes.(s.mode), _ -> '' }
+		})
+		ui.show('startButton', !running?)
+		ui.show('joinButton', !running? & player.team = 0)
+		ui.show('teamButton', !running? & player.team != 0 & game.coop != true)
+		ui.show('modeButton', !running? & len(game.modes) > 0)
+		ui.show('botsButton', !running? & !app.online)
+		ui.show('stopButton', running?)
+		drawing? := game.draws = true & running? & s.data.performer = app.pid
+		ui.show('gotButton', drawing?)
+		ui.show('skipButton', drawing?)
+	}
+	power := if app.charge { 0 -> 0, _ -> math.min(1, (now - app.charge) / ChargeSeconds) }
+	ui.byId('power').style.width <- string(int(power * 100)) + '%'
+}
+
+fn frame(ms) {
+	now := ms / 1000
+	dt := math.clamp(now - app.last, 0, 0.05)
+	app.last <- now
+	requestAnimationFrame(frame)
+	ratio := math.min(window.devicePixelRatio, 2)
+	w := int(canvas.clientWidth * ratio)
+	h := int(canvas.clientHeight * ratio)
+	if canvas.width != w | canvas.height != h -> {
+		canvas.width <- w
+		canvas.height <- h
+	}
+	if app.ctx != ? -> {
+		if !app.menu -> holding(seconds())
+		if player := me() {
+			? -> ?
+			_ -> {
+				if !app.online -> adopt(player)
+				movePlayer(player, dt)
+			}
+		}
+		if app.online {
+			true -> {
+				app.sync <- app.sync + dt
+				if !app.syncing & app.sync >= SyncEvery -> {
+					app.sync <- 0
+					synchronise()
+				}
+			}
+			_ -> {
+				sim.update(app.ctx, app.s, dt)
+				if player := me() {
+					? -> ?
+					_ -> adopt(player)
+				}
+			}
+		}
+		if app.s != ? -> drainEvents()
+		built := scene(seconds())
+		cam := gl.camera(eye(), app.yaw, app.pitch, w / math.max(h, 1))
+		fogScale := if app.ctx.w.terrain { ? -> 0.004, _ -> 0.006 }
+		gl.draw(renderer, cam, app.ctx.room.sky, fogScale, built.vertices)
+		drawLabels(cam, built.labels)
+		hud(seconds())
+		checkPortals()
+	}
+}
+
+// ---- input ---------------------------------------------------------------
+
+fn locked?() document.pointerLockElement = canvas
+
+fn openMenu(open?) {
+	app.menu <- open?
+	ui.show('menu', open?)
+	app.down <- {}
+	app.firing <- false
+	app.charge <- 0
+	if open? & locked?() -> document.exitPointerLock()
+}
+
+fn capture() {
+	ui.unlockAudio()
+	if !locked?() & canvas.requestPointerLock != ? -> canvas.requestPointerLock()
+}
+
+fn turn(dx, dy) {
+	app.yaw <- app.yaw + dx * Sensitivity
+	app.pitch <- math.clamp(app.pitch - dy * Sensitivity, -1.45, 1.45)
+}
+
+fn press() if app.ctx != ? -> {
+	game := app.ctx.game
+	app.firing <- true
+	app.line <- app.line + 1
+	if game.charge {
+		true -> app.charge <- seconds()
+		_ -> fire(1)
+	}
+}
+
+fn release() {
+	if app.charge != 0 -> fire(math.min(1, (seconds() - app.charge) / ChargeSeconds))
+	app.charge <- 0
+	app.firing <- false
+}
+
+fn onKey(code) if code {
+	input.VK_Q -> openMenu(!app.menu)
+	input.VK_E -> send({ type: 'interact' })
+	input.VK_J -> send({ type: 'join' })
+	input.VK_T -> send({ type: 'switch' })
+	input.VK_M -> send({ type: 'mode' })
+	input.VK_B -> send({ type: 'bots' })
+	input.VK_G -> send({ type: 'got' })
+	input.VK_K -> send({ type: 'skip' })
+	input.VK_X -> send({ type: 'stop' })
+	input.VK_R -> if app.ctx != ? -> respawn()
+	input.VK_RETURN -> send({ type: 'start' })
+}
+
+window.addEventListener('keydown', fn(e) if e.target.tagName != 'INPUT' -> {
+	code := e.keyCode
+	if code = input.VK_SPACE | (code >= input.VK_LEFT & code <= input.VK_DOWN) ->
+		e.preventDefault()
+	app.down.(string(code)) := true
+	if !e.repeat -> onKey(code)
+})
+
+window.addEventListener('keyup', fn(e) app.down.(string(e.keyCode)) := false)
+window.addEventListener('blur', fn(e) {
+	app.down <- {}
+	release()
+})
+
+canvas.addEventListener('contextmenu', fn(e) e.preventDefault())
+
+canvas.addEventListener('mousedown', fn(e) if !app.menu -> {
+	ui.unlockAudio()
+	if {
+		e.button = 2 -> send({ type: 'interact' })
+		locked?() -> press()
+		// without pointer lock (some embedded previews) drag to look
+		_ -> {
+			app.drag <- 1
+			capture()
+			press()
+		}
+	}
+})
+
+window.addEventListener('mouseup', fn(e) if e.button = 0 -> {
+	// a long drag was a look-around, not a throw or shot
+	if app.drag > 40 -> app.charge <- 0
+	app.drag <- 0
+	release()
+})
+
+window.addEventListener('mousemove', fn(e) if {
+	locked?() -> turn(e.movementX, e.movementY)
+	app.drag > 0 -> {
+		app.drag <- app.drag + math.abs(e.movementX) + math.abs(e.movementY)
+		turn(e.movementX * 1.6, e.movementY * 1.6)
+	}
+})
+
+// ---- menu and HUD buttons ------------------------------------------------
+
+grid := ui.byId('rooms')
+rooms.list |> std.each(fn(room) ui.button(grid, room.title, fn() {
+	openMenu(false)
+	capture()
+	loadRoom(room.id)
+}))
+
+actions := ui.byId('actions')
+[
+	['startButton', 'Start (Enter)', 'start']
+	['joinButton', 'Join (J)', 'join']
+	['teamButton', 'Switch team (T)', 'switch']
+	['modeButton', 'Mode (M)', 'mode']
+	['botsButton', 'Bots on/off (B)', 'bots']
+	['gotButton', 'Got it! (G)', 'got']
+	['skipButton', 'Skip (K)', 'skip']
+	['stopButton', 'Stop match (X)', 'stop']
+] |> std.each(fn(spec) {
+	[id, label, kind] := spec
+	ui.button(actions, label, fn() send({ type: kind })).id <- id
+})
+ui.button(ui.byId('corner'), 'Menu (Q)', fn() openMenu(true))
+ui.button(ui.byId('resume'), 'Back to the game', fn() {
+	openMenu(false)
+	capture()
+})
+
+if renderer {
+	? -> ui.text('loading', 'This browser has no WebGL, which the game needs.')
+	_ -> {
+		start := std.slice(string(location.hash), 1)
+		loadRoom(if rooms.find(start) { ? -> 'lockerroom', _ -> start })
+		requestAnimationFrame(frame)
+	}
+}

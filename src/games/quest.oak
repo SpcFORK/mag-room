@@ -1,0 +1,268 @@
+// Epic Quest (QuestGame.cs): co-op rooms full of monsters (3 HP; a touch
+// sends you back to the checkpoint). Clearing a room scores 1 and opens the
+// door to the next one.
+
+std := import('std')
+math := import('math')
+random := import('random')
+g := import('gui-3dmath')
+geo := import('../geo')
+kit := import('../kit')
+world := import('../world')
+
+Vec3 := g.Vec3
+
+EnemyHp := 3
+Blaster := 0.35
+KoSeconds := 3
+
+fn roomNumbers(ctx) std.range(1, 12) |> std.filter(fn(n) ctx.marks.enemies |>
+	std.some(fn(e) e.0 = n))
+
+fn checkpoint(ctx, n, i) {
+	list := ctx.marks.rooms |> std.filter(fn(r) r.0 = n)
+	if len(list) = 0 {
+		true -> {
+			[_, _, x, y, z] := (ctx.marks.enemies |> std.filter(fn(e) e.0 = n)).0
+			Vec3(x + 3, y + 0.5, z)
+		}
+		_ -> {
+			[_, x, y, z] := list.(i % len(list))
+			Vec3(x, y + 0.1, z)
+		}
+	}
+}
+
+fn encounterNumbers(ctx, n) std.range(1, 12) |> std.filter(fn(k) ctx.marks.enemies |>
+	std.some(fn(e) e.0 = n & e.1 = k))
+
+fn room(s) s.data.rooms.(s.data.room)
+
+fn spawnEncounter(ctx, s) {
+	n := room(s)
+	k := encounterNumbers(ctx, n).(s.data.wave)
+	marks := ctx.marks.enemies |> std.filter(fn(e) e.0 = n & e.1 = k)
+	s.data.enemies <- marks |> std.map(fn(e, i) {
+		[_, _, x, y, z] := e
+		pos := Vec3(x, y, z)
+		floor := world.floorAt(ctx.w, pos.x, pos.y + 0.5, pos.z)
+		{
+			id: i
+			pos: pos
+			hp: EnemyHp
+			flyer: pos.y - floor > 1.2
+			vy: 0
+			ground: true
+			rise: 0.8 + i * 0.25
+		}
+	})
+}
+
+fn enterRoom(ctx, s) {
+	s.data.wave <- 0
+	s.data.open <- false
+	kit.players(s) |> std.each(fn(p, i) {
+		p.out <- false
+		kit.teleport(s, p, checkpoint(ctx, room(s), i), 0)
+	})
+	spawnEncounter(ctx, s)
+	enemy := s.data.enemies.0
+	kit.players(s) |> std.each(fn(p) p.yaw <- geo.facing(p.pos, enemy.pos))
+	kit.say(s, 'Room ' + string(s.data.room + 1) + ' of ' + string(len(s.data.rooms)))
+}
+
+fn setup(ctx, s) {
+	s.data.rooms <- roomNumbers(ctx)
+	s.data.room <- 0
+	s.data.wave <- 0
+	s.data.enemies <- []
+	s.data.open <- false
+	s.data.timer <- 0
+	s.data.door <- Vec3(0, -100, 0)
+}
+
+fn start(ctx, s) {
+	s.data.room <- 0
+	s.data.clock <- 0
+	kit.players(s) |> std.each(fn(p) p.team <- 1)
+	enterRoom(ctx, s)
+}
+
+fn door(ctx, s) {
+	list := ctx.marks.doors |> std.filter(fn(d) d.0 = room(s))
+	if len(list) = 0 {
+		true -> checkpoint(ctx, room(s), 0)
+		_ -> {
+			[_, x, y, z] := list.0
+			Vec3(x, y, z)
+		}
+	}
+}
+
+fn cleared(ctx, s) if s.data.wave + 1 < len(encounterNumbers(ctx, room(s))) {
+	true -> {
+		s.data.wave <- s.data.wave + 1
+		spawnEncounter(ctx, s)
+		kit.say(s, 'More monsters!')
+	}
+	_ -> {
+		s.data.open <- true
+		s.data.timer <- 12
+		s.data.door <- door(ctx, s)
+		kit.addScore(s, 1, 1)
+		kit.emit(s, { type: 'sound', name: 'goal' })
+		kit.say(s, 'Room cleared! Head for the glowing door')
+	}
+}
+
+fn moveEnemy(ctx, s, e, dt) if e.rise > 0 {
+	true -> e.rise <- e.rise - dt
+	_ -> {
+		targets := kit.players(s) |> std.filter(fn(p) !p.out)
+		if p := kit.nearest(e, targets) {
+			? -> ?
+			_ -> {
+				d := g.Vec3Distance(e.pos, p.pos)
+				if d < 30 -> if e.flyer {
+					true -> {
+						to := g.Vec3Sub(geo.up(p.pos, 0.3), e.pos)
+						e.pos <- g.Vec3Add(e.pos, g.Vec3Scale(g.Vec3Normalize(to), 2.2 * dt))
+					}
+					_ -> {
+						yaw := geo.facing(e.pos, p.pos)
+						world.move(ctx.w, e, sin(yaw) * 2, cos(yaw) * 2, dt)
+					}
+				}
+				if geo.flatDist(e.pos, p.pos) < 0.9 & math.abs(e.pos.y - p.pos.y) < 1.5 -> {
+					p.out <- true
+					p.respawn <- KoSeconds
+					kit.teleport(s, p, checkpoint(ctx, room(s), 0), p.yaw)
+					kit.emit(s, { type: 'sound', name: 'hit' })
+					kit.say(s, p.name + ' was knocked out')
+				}
+			}
+		}
+	}
+}
+
+fn step(ctx, s, dt) if s.phase = kit.Running -> {
+	s.data.clock <- s.data.clock + dt
+	kit.players(s) |> std.each(fn(p) if p.out -> {
+		p.respawn <- p.respawn - dt
+		if p.respawn <= 0 -> p.out <- false
+	})
+	if s.data.open {
+		true -> {
+			s.data.timer <- s.data.timer - dt
+			through := kit.humans(s) |> std.some(fn(p) g.Vec3Distance(p.pos, s.data.door) < 3)
+			if through | s.data.timer <= 0 -> if s.data.room + 1 < len(s.data.rooms) {
+				true -> {
+					s.data.room <- s.data.room + 1
+					enterRoom(ctx, s)
+				}
+				_ -> {
+					s.data.open <- false
+					kit.finish(s, 'Quest complete in ' + kit.clock(s.data.clock))
+				}
+			}
+		}
+		_ -> {
+			s.data.enemies |> std.each(fn(e) moveEnemy(ctx, s, e, dt))
+			if len(s.data.enemies) = 0 -> cleared(ctx, s)
+		}
+	}
+}
+
+fn damage(s, e, amount) {
+	e.hp <- e.hp - amount
+	kit.emit(s, { type: 'sound', name: 'bounce' })
+	if e.hp <= 0 -> s.data.enemies <- s.data.enemies |> std.filter(fn(o) o.id != e.id)
+}
+
+fn shoot(ctx, s, p, dir) if p.cooldown <= 0 & !p.out -> {
+	p.cooldown <- Blaster
+	eye := geo.up(p.pos, kit.Eye)
+	targets := if s.data.enemies {
+		? -> []
+		_ -> s.data.enemies
+	}
+	hit := kit.hitscan(ctx, targets, eye, dir, 40)
+	kit.emit(s, {
+		type: 'shot'
+		a: geo.up(p.pos, 1.3)
+		b: g.Vec3Add(eye, g.Vec3Scale(dir, hit.t))
+		team: 1
+		by: p.id
+	})
+	if hit.who != ? -> damage(s, hit.who, 1)
+}
+
+fn primary(ctx, s, p, dir, power) shoot(ctx, s, p, dir)
+
+// interact swings a sword: short range, double damage
+fn interact(ctx, s, p) if p.cooldown <= 0 & !p.out -> {
+	p.cooldown <- 0.6
+	f := geo.forward(p.yaw, 0)
+	s.data.enemies |> std.each(fn(e) {
+		to := g.Vec3Sub(e.pos, p.pos)
+		if g.Vec3Length(to) < 2.6 & g.Vec3Dot(to, f) > 0 -> damage(s, e, 2)
+	})
+}
+
+fn touch(ctx, s, p) ?
+
+fn bot(ctx, s, p, dt) if !p.out & s.phase = kit.Running -> {
+	p.think <- p.think - dt
+	leader := kit.nearest(p, kit.humans(s))
+	goal := if s.data.open {
+		true -> s.data.door
+		_ -> if leader {
+			? -> p.pos
+			_ -> leader.pos
+		}
+	}
+	if g.Vec3Distance(p.pos, goal) > 40 -> kit.teleport(s, p, goal, p.yaw)
+	if geo.flatDist(p.pos, goal) > 2.5 -> kit.walk(ctx, s, p, goal, 3.5, dt)
+	if p.think <= 0 -> {
+		p.think <- random.number(0.9, 1.8)
+		eye := geo.up(p.pos, kit.Eye)
+		if e := kit.nearest(p, s.data.enemies) {
+			? -> ?
+			_ -> {
+				aim := geo.up(e.pos, 0.9)
+				if world.visible?(ctx.w, eye, aim) -> {
+					p.yaw <- geo.facing(p.pos, e.pos)
+					wild := Vec3(geo.jitter(0.5), geo.jitter(0.5), geo.jitter(0.5))
+					shoot(ctx, s, p, g.Vec3Normalize(g.Vec3Sub(g.Vec3Add(aim, wild), eye)))
+				}
+			}
+		}
+	}
+}
+
+fn status(s, p) if s.phase = kit.Running {
+	true -> 'Room ' + string(s.data.room + 1) + '/' + string(len(s.data.rooms)) + '  ' +
+		if s.data.open {
+			true -> 'door open'
+			_ -> string(len(s.data.enemies)) + ' monsters'
+		}
+	_ -> 'Co-op adventure'
+}
+
+game := {
+	name: 'Epic Quest'
+	help: 'Click to blast, E to swing your sword'
+	bots: 3
+	modes: []
+	charge: false
+	auto: true
+	coop: true
+	setup: setup
+	start: start
+	step: step
+	primary: primary
+	interact: interact
+	touch: touch
+	bot: bot
+	status: status
+}

@@ -1,0 +1,202 @@
+// Dodgeball (DodgeballGame.cs): no friendly fire, a hit needs speed >= 2 and
+// never counts against the thrower, outs wait on the sideline, the round goes
+// to the surviving team (double KO: nobody), a 75 s timeout goes to the team
+// with more players alive, first to 3 and at most 6 rounds.
+
+std := import('std')
+math := import('math')
+random := import('random')
+g := import('gui-3dmath')
+geo := import('../geo')
+kit := import('../kit')
+
+Vec3 := g.Vec3
+
+RoundSeconds := 75
+ThrowSpeed := 16
+
+fn bounds(t) if t {
+	1 -> [-4.4, -8.8, 4.4, -0.35]
+	_ -> [-4.4, 0.35, 4.4, 8.8]
+}
+
+fn setup(ctx, s) {
+	s.balls <- [-2.5, 0, 2.5] |> std.map(fn(x) kit.newBall(Vec3(x, 0.3, 0), 0.22, 'dodge'))
+}
+
+fn newRound(ctx, s) {
+	s.data.round <- s.data.round + 1
+	s.data.left <- RoundSeconds
+	s.data.pause <- 0
+	s.balls |> std.each(fn(b) kit.resetBall(b, b.home))
+	[1, 2] |> std.each(fn(t) kit.team(s, t) |> std.each(fn(p, i) {
+		p.out <- false
+		p.ball <- -1
+		p.bounds <- bounds(t)
+		kit.sendHome(ctx, s, p, i)
+	}))
+	kit.say(s, 'Round ' + string(s.data.round))
+}
+
+fn start(ctx, s) {
+	s.data.round <- 0
+	newRound(ctx, s)
+}
+
+fn knockOut(ctx, s, p) {
+	kit.release(s, p)
+	p.out <- true
+	p.bounds <- ?
+	i := len(kit.team(s, p.team) |> std.filter(fn(q) q.out))
+	if pos := kit.spot(ctx, 'side' + string(p.team), i) {
+		? -> ?
+		_ -> kit.teleport(s, p, pos, geo.facing(pos, ctx.center))
+	}
+	kit.say(s, p.name + ' is out!')
+}
+
+fn endRound(ctx, s, t) {
+	if t = 0 {
+		true -> kit.say(s, 'Nobody takes the round')
+		_ -> {
+			kit.addScore(s, t, 1)
+			kit.say(s, 'Team ' + string(t) + ' takes the round')
+		}
+	}
+	if s.score.1 >= 3 | s.score.2 >= 3 | s.data.round >= 6 {
+		true -> {
+			kit.players(s) |> std.each(fn(p) {
+				p.bounds <- ?
+				p.out <- false
+			})
+			kit.finish(s, kit.winner(s))
+		}
+		_ -> s.data.pause <- 3
+	}
+}
+
+fn hits(ctx, s, b) if b.live & b.holder = '' & g.Vec3Length(b.vel) >= 2 -> {
+	targets := kit.players(s) |> std.filter(fn(p) !p.out & p.team != 0 &
+		p.team != b.team & p.id != b.by)
+	targets |> std.each(fn(p) if b.live -> {
+		y := math.clamp(b.pos.y, p.pos.y + 0.2, p.pos.y + 1.65)
+		if g.Vec3Distance(b.pos, Vec3(p.pos.x, y, p.pos.z)) < b.r + 0.35 -> {
+			b.live <- false
+			b.vel <- Vec3(-b.vel.x * 0.25, 2, -b.vel.z * 0.25)
+			kit.emit(s, { type: 'sound', name: 'hit' })
+			knockOut(ctx, s, p)
+		}
+	})
+}
+
+fn step(ctx, s, dt) {
+	s.balls |> std.each(fn(b) {
+		if kit.stepBall(ctx, b, dt, 6, 0.55) -> {
+			b.live <- false
+			kit.emit(s, { type: 'sound', name: 'bounce' })
+		}
+		if s.phase = kit.Running -> hits(ctx, s, b)
+	})
+	if s.phase = kit.Running -> if s.data.pause > 0 {
+		true -> {
+			s.data.pause <- s.data.pause - dt
+			if s.data.pause <= 0 -> newRound(ctx, s)
+		}
+		_ -> {
+			s.data.left <- s.data.left - dt
+			one := len(kit.active(s, 1))
+			two := len(kit.active(s, 2))
+			if {
+				one = 0 & two = 0 -> endRound(ctx, s, 0)
+				one = 0 -> endRound(ctx, s, 2)
+				two = 0 -> endRound(ctx, s, 1)
+				s.data.left <= 0 -> endRound(ctx, s, if {
+					one > two -> 1
+					two > one -> 2
+					_ -> 0
+				})
+			}
+		}
+	}
+}
+
+fn primary(ctx, s, p, dir, power) if p.ball >= 0 & !p.out -> {
+	kit.throwBall(s, p, dir, ThrowSpeed * (0.6 + 0.4 * power))
+}
+
+fn interact(ctx, s, p) kit.grab(s, p, 1.6)
+
+// balls are picked up by walking into them
+fn touch(ctx, s, p) if !p.out -> kit.grab(s, p, 0.9)
+
+fn bot(ctx, s, p, dt) if !p.out & p.bounds != ? -> {
+	foes := kit.active(s, 3 - p.team)
+	if p.ball >= 0 {
+		true -> {
+			p.think <- p.think - dt
+			if foe := kit.nearest(p, foes) {
+				? -> ?
+				_ -> {
+					p.yaw <- geo.facing(p.pos, foe.pos)
+					if p.think <= 0 -> {
+						from := geo.up(p.pos, 1.4)
+						d := geo.flatDist(p.pos, foe.pos)
+						// lead the arc: a 6 m/s^2 ball drops 3 t^2 metres
+						drop := 3 * (d / ThrowSpeed) * (d / ThrowSpeed)
+						to := Vec3(
+							foe.pos.x + geo.jitter(0.9)
+							foe.pos.y + 1 + drop + geo.jitter(0.5)
+							foe.pos.z
+						)
+						kit.throwBall(s, p, g.Vec3Normalize(g.Vec3Sub(to, from)), ThrowSpeed)
+						p.think <- random.number(0.8, 2.2)
+					}
+				}
+			}
+		}
+		_ -> {
+			b := p.bounds
+			free := s.balls |> std.filter(fn(ball) ball.holder = '' & ball.pos.z > b.1 - 0.6 &
+				ball.pos.z < b.3 + 0.6 & g.Vec3Length(ball.vel) < 4)
+			if len(free) > 0 {
+				true -> {
+					kit.walk(ctx, s, p, kit.nearest(p, free).pos, 3.2, dt)
+					kit.grab(s, p, 1.2)
+					if p.ball >= 0 -> p.think <- random.number(0.8, 1.8)
+				}
+				_ -> {
+					// nothing to pick up: keep shuffling
+					p.think <- p.think - dt
+					if p.think <= 0 -> {
+						p.think <- random.number(0.6, 1.4)
+						p.goalx <- random.number(b.0, b.2)
+						p.goalz <- random.number(b.1 + 2, b.3 - 2)
+					}
+					kit.walk(ctx, s, p, Vec3(p.goalx, p.pos.y, p.goalz), 2.5, dt)
+				}
+			}
+		}
+	}
+}
+
+fn status(s, p) if s.phase = kit.Running {
+	true -> 'Round ' + string(s.data.round) + '  ' + kit.clock(s.data.left) + '  alive ' +
+		string(len(kit.active(s, 1))) + ' v ' + string(len(kit.active(s, 2)))
+	_ -> 'First to 3 rounds'
+}
+
+game := {
+	name: 'Dodgeball'
+	help: 'Walk into a ball to pick it up, click to throw'
+	bots: 6
+	modes: []
+	charge: true
+	setup: setup
+	start: start
+	step: step
+	primary: primary
+	interact: interact
+	touch: touch
+	bot: bot
+	status: status
+}

@@ -1,0 +1,126 @@
+// Paddleball (PaddleballGame.cs): a walled court, a point whenever the ball
+// gets past a team's end line, 2 s goal cooldown, first to 5.
+
+std := import('std')
+math := import('math')
+g := import('gui-3dmath')
+geo := import('../geo')
+kit := import('../kit')
+
+Vec3 := g.Vec3
+
+ScoreToWin := 5
+GoalLine := 6.6
+NetHeight := 0.9
+
+fn bounds(t) if t {
+	1 -> [-1.15, 0.45, 1.15, 6.4]
+	_ -> [-1.15, -6.4, 1.15, -0.45]
+}
+
+// team 1 defends +z, team 2 defends -z
+fn side(t) if t { 1 -> 1, _ -> -1 }
+
+fn serve(s, t) {
+	b := s.balls.0
+	kit.resetBall(b, Vec3(0, 1.3, side(t) * 3.5))
+	s.data.idle <- 0
+}
+
+fn setup(ctx, s) {
+	s.balls <- [kit.newBall(Vec3(0, 1.3, 3.5), 0.12, 'paddle')]
+	s.data.cooldown <- 0
+	s.data.idle <- 0
+}
+
+fn start(ctx, s) {
+	[1, 2] |> std.each(fn(t) kit.team(s, t) |> std.each(fn(p, i) {
+		p.bounds <- bounds(t)
+		kit.sendHome(ctx, s, p, i)
+	}))
+	serve(s, 1)
+}
+
+fn point(ctx, s, t) {
+	kit.addScore(s, t, 1)
+	s.data.cooldown <- 2
+	kit.emit(s, { type: 'sound', name: 'goal' })
+	kit.say(s, 'Point for team ' + string(t))
+	if s.score.(t) >= ScoreToWin {
+		true -> {
+			kit.players(s) |> std.each(fn(p) p.bounds <- ?)
+			kit.finish(s, kit.winner(s))
+		}
+		_ -> serve(s, 3 - t)
+	}
+}
+
+fn step(ctx, s, dt) {
+	b := s.balls.0
+	z := b.pos.z
+	if kit.stepBall(ctx, b, dt, 6, 0.85) -> kit.emit(s, { type: 'sound', name: 'bounce' })
+	if z * b.pos.z < 0 & b.pos.y < NetHeight -> {
+		b.pos.z <- if z > 0 { true -> 0.15, _ -> -0.15 }
+		b.vel.z <- -b.vel.z * 0.3
+	}
+	s.data.cooldown <- s.data.cooldown - dt
+	if s.phase = kit.Running & s.data.cooldown <= 0 -> {
+		if {
+			b.pos.z > GoalLine -> point(ctx, s, 2)
+			b.pos.z < -GoalLine -> point(ctx, s, 1)
+		}
+		if b.rest | g.Vec3Length(b.vel) < 1 {
+			true -> s.data.idle <- s.data.idle + dt
+			_ -> s.data.idle <- 0
+		}
+		if s.data.idle > 6 -> serve(s, if b.pos.z > 0 { true -> 1, _ -> 2 })
+	}
+}
+
+fn swing(s, p, dir) {
+	b := s.balls.0
+	hand := geo.up(p.pos, 1.1)
+	if p.cooldown <= 0 & g.Vec3Distance(hand, b.pos) < 2.2 -> {
+		out := -side(p.team)
+		vz := math.max(4, math.abs(dir.z) * 10) * out
+		b.vel <- Vec3(dir.x * 7, math.clamp(dir.y * 7 + 3.2, 1.5, 6), vz)
+		b.rest <- false
+		b.by <- p.id
+		p.cooldown <- 0.45
+		kit.emit(s, { type: 'sound', name: 'paddle' })
+	}
+}
+
+fn primary(ctx, s, p, dir, power) if p.team != 0 -> swing(s, p, dir)
+fn interact(ctx, s, p) ?
+fn touch(ctx, s, p) ?
+
+fn bot(ctx, s, p, dt) if p.bounds != ? -> {
+	b := s.balls.0
+	mine? := b.pos.z * side(p.team) > 0
+	target := if mine? {
+		true -> Vec3(b.pos.x, p.pos.y, b.pos.z + side(p.team) * 0.6)
+		_ -> Vec3(b.pos.x * 0.6, p.pos.y, side(p.team) * 4.5)
+	}
+	kit.walk(ctx, s, p, target, 3, dt)
+	p.yaw <- geo.facing(p.pos, b.pos)
+	if mine? & b.pos.y < 2.4 -> swing(s, p, Vec3(geo.jitter(0.25), 0.05, -side(p.team)))
+}
+
+fn status(s, p) 'First to ' + string(ScoreToWin)
+
+game := {
+	name: 'Paddleball'
+	help: 'Click to swing when the ball is close'
+	bots: 2
+	modes: []
+	charge: false
+	setup: setup
+	start: start
+	step: step
+	primary: primary
+	interact: interact
+	touch: touch
+	bot: bot
+	status: status
+}

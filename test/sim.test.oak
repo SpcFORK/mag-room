@@ -1,0 +1,87 @@
+// Headless match tests: every activity is loaded from its real level data and
+// played by bots. Run from the repo root: magnolia test/sim.test.oak [room...]
+
+std := import('std')
+fs := import('fs')
+json := import('json')
+math := import('math')
+g := import('gui-3dmath')
+sim := import('../src/sim')
+kit := import('../src/kit')
+world := import('../src/world')
+rooms := import('../src/rooms')
+
+state := { failed: 0, passed: 0 }
+
+fn check(name, ok) if ok {
+	true -> state.passed <- state.passed + 1
+	_ -> {
+		state.failed <- state.failed + 1
+		std.println('FAIL ' + name)
+	}
+}
+
+fn run(ctx, s, seconds) if seconds > 0 -> {
+	sim.update(ctx, s, 0.05)
+	run(ctx, s, seconds - 0.05)
+}
+
+// simulated seconds each activity gets; long matches only need to progress
+budget := {
+	dodgeball: 20, paddleball: 20, soccer: 12, river: 4, homestead: 3, quarry: 3
+	discgolf: 12, discmini: 12, charades: 6, quest: 8
+}
+
+wanted := std.slice(args(), 2)
+chosen := rooms.list |> std.filter(fn(r) len(wanted) = 0 | wanted |> std.some(fn(w) w = r.id))
+
+chosen |> std.each(fn(room) {
+	began := time()
+	level := json.parse(fs.readFile('data/levels/' + room.id + '.json'))
+	ctx := sim.load(room.id, level)
+	s := sim.create(ctx)
+	s.useBots <- true
+	p := sim.addPlayer(ctx, s, 'h1', 'Tester', false)
+
+	// the spawn must stand on something
+	floor := world.floorAt(ctx.w, p.pos.x, p.pos.y + 0.6, p.pos.z)
+	check(room.id + ': spawn has floor (' + string(p.pos.y - floor) + ')', p.pos.y - floor < 1)
+
+	// walking cannot tunnel out of the world
+	body := { pos: g.Vec3(p.pos.x, p.pos.y, p.pos.z), vy: 0, ground: true }
+	fn stroll(i) if i < 40 -> {
+		world.move(ctx.w, body, sin(ctx.yaw) * 4, cos(ctx.yaw) * 4, 0.05)
+		stroll(i + 1)
+	}
+	stroll(0)
+	check(room.id + ': walking stays above the floor plane', body.pos.y >= ctx.w.floor - 0.01)
+
+	if ctx.game.casual != true {
+		true -> {
+			sim.act(ctx, s, 'h1', { type: 'start' })
+			check(room.id + ': countdown', s.phase = kit.Starting)
+			run(ctx, s, 3.2)
+			check(room.id + ': running', s.phase = kit.Running)
+			check(room.id + ': bots joined', len(s.players) = ctx.game.bots |
+				len(s.players) = ctx.game.bots + 1)
+			before := json.serialize(s.players)
+			run(ctx, s, budget.(room.id))
+			check(room.id + ': bots move or act', json.serialize(s.players) != before)
+			std.println(room.id, 'score', s.score, 'phase', s.phase, sim.status(ctx, s, p))
+			s.events |> std.filter(fn(e) e.type = 'msg') |> std.takeLast(3) |>
+				std.each(fn(e) std.println('   ' + e.text))
+		}
+		_ -> {
+			sim.act(ctx, s, 'h1', { type: 'interact' })
+			check(room.id + ': can pick up a ball', p.ball >= 0)
+			sim.act(ctx, s, 'h1', { type: 'primary', dir: g.Vec3(0, 0.3, 1), power: 1 })
+			run(ctx, s, 2)
+			check(room.id + ': ball thrown', p.ball = -1)
+		}
+	}
+	check(room.id + ': state serialises', len(json.serialize(s)) > 100)
+	std.println(room.id, 'took', math.round(time() - began, 1), 's')
+})
+
+std.println(string(state.passed) + ' passed, ' + string(state.failed) + ' failed')
+if state.failed > 0 -> exit(1)

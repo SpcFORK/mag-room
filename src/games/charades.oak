@@ -1,0 +1,173 @@
+// 3D Charades (CharadesGame.cs): the performer draws in the air while their
+// team guesses out loud, then presses Got it or Skip. 60 s turns (30 s in Team
+// Lightning), two turns per team, the original ten-card deck.
+
+std := import('std')
+math := import('math')
+random := import('random')
+g := import('gui-3dmath')
+geo := import('../geo')
+kit := import('../kit')
+
+Vec3 := g.Vec3
+
+Deck := [
+	'ELEPHANT', 'SKATEBOARD', 'VOLCANO', 'PIZZA', 'ROCKET'
+	'DENTIST', 'TORNADO', 'GOLF', 'MERMAID', 'ROBOT'
+]
+RoundsPerTeam := 2
+MaxPoints := 1500
+
+fn setup(ctx, s) {
+	s.data.performer <- ''
+	s.data.word <- ''
+	s.data.strokes <- []
+	s.data.turn <- 0
+	s.data.left <- 0
+}
+
+fn draw(s) {
+	if len(s.data.deck) = 0 -> s.data.deck <- std.clone(Deck)
+	word := random.choice(s.data.deck)
+	s.data.deck <- s.data.deck |> std.filter(fn(w) w != word)
+	s.data.word <- word
+}
+
+fn clearInk(s) {
+	s.data.strokes <- []
+	s.data.stroke <- s.data.stroke + 1
+}
+
+// performers rotate among the humans of the team whose turn it is
+fn nextTurn(ctx, s) {
+	i := s.data.turn
+	s.data.turn <- i + 1
+	teams := if s.mode { 1 -> [1], _ -> [1, 2] }
+	if i >= RoundsPerTeam * len(teams) {
+		true -> kit.finish(s, if s.mode {
+			1 -> 'Together you guessed ' + string(s.score.1)
+			_ -> kit.winner(s)
+		})
+		_ -> {
+			t := teams.(i % len(teams))
+			pool := kit.humans(s) |> std.filter(fn(p) p.team = t | s.mode = 1)
+			if len(pool) = 0 -> pool <- kit.humans(s)
+			if len(pool) = 0 {
+				true -> kit.finish(s, 'No performer')
+				_ -> {
+					p := pool.(int(i / len(teams)) % len(pool))
+					s.data.performer <- p.id
+					s.data.team <- t
+					s.data.left <- if s.mode { 2 -> 30, _ -> 60 }
+					s.data.guess <- random.number(14, 30)
+					clearInk(s)
+					draw(s)
+					if pos := kit.spot(ctx, 'performer', 0) {
+						? -> ?
+						_ -> kit.teleport(s, p, pos, geo.facing(pos, ctx.center))
+					}
+					kit.say(s, p.name + ' is drawing')
+				}
+			}
+		}
+	}
+}
+
+fn start(ctx, s) {
+	s.data.turn <- 0
+	s.data.deck <- std.clone(Deck)
+	if s.mode = 1 -> kit.players(s) |> std.each(fn(p) p.team <- 1)
+	kit.players(s) |> std.each(fn(p, i) if pos := kit.spot(ctx, 'podium', i) {
+		? -> ?
+		_ -> kit.teleport(s, p, pos, geo.facing(pos, Vec3(0, 0, 2)))
+	})
+	nextTurn(ctx, s)
+}
+
+fn step(ctx, s, dt) if s.phase = kit.Running -> {
+	s.data.left <- s.data.left - dt
+	// bots shout a guess once there is something to look at
+	if len(s.data.strokes) > 25 -> {
+		s.data.guess <- s.data.guess - dt
+		if s.data.guess <= 0 -> {
+			guessers := kit.players(s) |> std.filter(fn(p) p.bot)
+			if len(guessers) > 0 -> {
+				word := if rand() < 0.5 { true -> s.data.word, _ -> random.choice(Deck) }
+				kit.say(s, random.choice(guessers).name + ' guesses: ' + word + '?')
+			}
+			s.data.guess <- random.number(5, 9)
+		}
+	}
+	if s.data.left <= 0 | s.players.(s.data.performer) = ? -> {
+		kit.say(s, 'Time! It was ' + s.data.word)
+		nextTurn(ctx, s)
+	}
+}
+
+fn answer(ctx, s, p, got?) if s.phase = kit.Running & p.id = s.data.performer -> {
+	if got? {
+		true -> {
+			kit.addScore(s, if s.mode { 1 -> 1, _ -> s.data.team }, 1)
+			kit.emit(s, { type: 'sound', name: 'goal' })
+			kit.say(s, 'Got it! It was ' + s.data.word)
+		}
+		_ -> kit.say(s, 'Skipped ' + s.data.word)
+	}
+	draw(s)
+	clearInk(s)
+}
+
+// ink adds a point of the 3D drawing; a new id starts a new line
+fn ink(ctx, s, p, pos, line) if (s.phase != kit.Running | p.id = s.data.performer) &
+	g.Vec3Distance(geo.up(p.pos, kit.Eye), pos) < 4 -> {
+	s.data.strokes << { p: pos, l: line }
+	if len(s.data.strokes) > MaxPoints ->
+		s.data.strokes <- std.slice(s.data.strokes, len(s.data.strokes) - MaxPoints)
+}
+
+fn primary(ctx, s, p, dir, power) ?
+fn interact(ctx, s, p) if s.phase != kit.Running | p.id = s.data.performer -> clearInk(s)
+fn touch(ctx, s, p) ?
+
+fn bot(ctx, s, p, dt) if pos := kit.spot(ctx, 'podium', int(std.slice(p.id, 3))) {
+	? -> ?
+	_ -> {
+		kit.walk(ctx, s, p, pos, 2, dt)
+		p.yaw <- geo.facing(p.pos, Vec3(0, p.pos.y, 2))
+	}
+}
+
+fn status(s, p) if s.phase = kit.Running {
+	true -> {
+		who := if q := s.players.(s.data.performer) {
+			? -> ''
+			_ -> q.name + ' is drawing  '
+		}
+		word := if p.id = s.data.performer { true -> 'YOUR WORD: ' + s.data.word + '  ', _ -> '' }
+		word + who + kit.clock(s.data.left)
+	}
+	_ -> 'Draw in the air, team guesses out loud'
+}
+
+game := {
+	name: '3D Charades'
+	help: 'Hold click to draw, G got it, K skip, E clears the drawing'
+	bots: 4
+	modes: ['Teams', 'Together', 'Team Lightning']
+	charge: false
+	draws: true
+	setup: fn(ctx, s) {
+		setup(ctx, s)
+		s.data.stroke <- 0
+		s.data.deck <- std.clone(Deck)
+	}
+	start: start
+	step: step
+	primary: primary
+	interact: interact
+	touch: touch
+	bot: bot
+	answer: answer
+	ink: ink
+	status: status
+}

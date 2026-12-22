@@ -1,0 +1,50 @@
+// Hangout rooms (Locker Room, Dorm, Event Room, Kart Racing prototype): no
+// rules, just balls to throw around.
+
+std := import('std')
+g := import('gui-3dmath')
+geo := import('../geo')
+kit := import('../kit')
+
+Vec3 := g.Vec3
+
+fn setup(ctx, s) {
+	o := ctx.origin
+	f := geo.forward(ctx.yaw, 0)
+	s.balls <- std.range(4) |> std.map(fn(i) {
+		side := i - 1.5
+		pos := Vec3(o.x + f.x * 1.6 + f.z * side * 0.7, o.y + 0.5, o.z + f.z * 1.6 - f.x * side * 0.7)
+		b := kit.newBall(pos, 0.18, 'basket')
+		b.rest <- false
+		b
+	})
+}
+
+fn start(ctx, s) ?
+fn step(ctx, s, dt) s.balls |> std.each(fn(b) if kit.stepBall(ctx, b, dt, 9, 0.7) ->
+	kit.emit(s, { type: 'sound', name: 'bounce' }))
+fn primary(ctx, s, p, dir, power) if p.ball >= 0 -> kit.throwBall(s, p, dir, 4 + 10 * power)
+fn interact(ctx, s, p) if p.ball >= 0 {
+	true -> kit.release(s, p)
+	_ -> kit.grab(s, p, 2.2)
+}
+fn touch(ctx, s, p) ?
+fn bot(ctx, s, p, dt) ?
+fn status(s, p) 'Hang out. Press Q to pick an activity'
+
+game := {
+	name: 'Hangout'
+	help: 'E picks up a ball, hold click to throw'
+	bots: 0
+	modes: []
+	charge: true
+	casual: true
+	setup: setup
+	start: start
+	step: step
+	primary: primary
+	interact: interact
+	touch: touch
+	bot: bot
+	status: status
+}
