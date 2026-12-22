@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dump Unity Terrain heightmaps, which the source repo's export_bundle.py skips.
+"""Dump Unity Terrain heightmaps, which the scene export skips.
 
 Usage: terrain_dump.py data.unity3d OUT_DIR   ->  OUT_DIR/levelNN.json
 The only non-Magnolia step: it needs UnityPy to read the binary bundle.

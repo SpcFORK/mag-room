@@ -5,7 +5,7 @@
 // One port for everything: static files over GET, and POST /api/sync, where a
 // client reports where it is plus what it did and gets the room state back.
 // Rooms step lazily, on each request, with the same sim.oak the browser uses.
-// Like VRChat, player movement is owned by the client; rules run here.
+// Player movement is owned by the client; rules run here.
 
 std := import('std')
 str := import('str')
@@ -210,4 +210,4 @@ listen('0.0.0.0:' + port, fn(evt) if evt.type {
 	:error -> std.println('server error: ' + evt.error)
 	_ -> serve(evt.req, evt.end)
 })
-std.println('Rec Room in Magnolia on http://0.0.0.0:' + port)
+std.println('mag-room on http://0.0.0.0:' + port)

@@ -64,7 +64,7 @@ fn insert(w, box) {
 }
 
 // build turns level data into a world. floor is a safety plane for rooms whose
-// original floor was a mesh rather than a box.
+// floor has no box collider.
 fn build(level, floor) {
 	w := { boxes: [], cells: {}, big: [], terrain: level.terrain, floor: floor }
 	level.boxes |> std.each(fn(b) {

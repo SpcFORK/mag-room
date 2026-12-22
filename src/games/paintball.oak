@@ -1,4 +1,4 @@
-// Paintball (PaintballCTF.cs): Capture the Flag (3 captures) or Team Battle
+// Paintball: Capture the Flag (3 captures) or Team Battle
 // (15 splats), 9 minute clock, 3 s respawn, hitscan range 60 with a 0.25 s
 // cooldown. Touch the enemy flag to carry it, your own base to capture; a
 // splatted carrier drops it, it returns after 20 s or when its team touches it.

@@ -1,8 +1,8 @@
-// import_levels.oak -- turn the source repo's scene export into game levels.
+// import_levels.oak -- turn a scene export into game levels.
 //
 // Usage: magnolia tools/import_levels.oak EXPORT_DIR OUT_DIR N [N...]
-//   EXPORT_DIR holds scenes/levelNN.json (tools/export_bundle.py in
-//   vrchat-rec-rooms) and terrain/levelNN.json (tools/terrain_dump.py here).
+//   EXPORT_DIR holds scenes/levelNN.json (produced by an
+//   external exporter) and terrain/levelNN.json (tools/terrain_dump.py here).
 //
 // Keeps what defines a room: solid box and capsule colliders, the terrain
 // heightmap and named gameplay markers. No meshes, textures or audio.

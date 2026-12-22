@@ -1,4 +1,4 @@
-// Dodgeball (DodgeballGame.cs): no friendly fire, a hit needs speed >= 2 and
+// Dodgeball: no friendly fire, a hit needs speed >= 2 and
 // never counts against the thrower, outs wait on the sideline, the round goes
 // to the surviving team (double KO: nobody), a 75 s timeout goes to the team
 // with more players alive, first to 3 and at most 6 rounds.

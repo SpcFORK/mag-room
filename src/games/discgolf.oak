@@ -1,6 +1,4 @@
-// Disc Golf (DiscGolfGame.cs), holes and par names from the original. The
-// VRChat version shared one disc and only counted basket entries; here every
-// player has a disc and every throw is a stroke.
+// Disc Golf: every player has a disc and every throw is a stroke.
 
 std := import('std')
 math := import('math')
@@ -209,7 +207,7 @@ fn primary(ctx, s, p, dir, power) if s.phase = kit.Running -> if d := s.data.dis
 	}
 }
 
-// interact walks you to your disc (the original teleported too)
+// interact walks you to your disc
 fn interact(ctx, s, p) if d := s.data.discs.(p.id) {
 	? -> ?
 	_ -> if !d.flying & !d.done -> {

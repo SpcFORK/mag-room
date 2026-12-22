@@ -1,5 +1,5 @@
 // geo.oak -- the few 3D helpers the game needs on top of gui-3dmath.
-// Positions are gui-3dmath Vec3 values in Unity space: +y up, +z forward at
+// Positions are gui-3dmath Vec3 values in this space: +y up, +z forward at
 // yaw 0, +x to the right.
 
 g := import('gui-3dmath')
@@ -20,7 +20,6 @@ fn facing(a, b) if a.x = b.x & a.z = b.z {
 	_ -> math.orient(0, 0, b.z - a.z, b.x - a.x)
 }
 
-fn elevation(a, b) math.orient(0, 0, math.hypot(a.x, a.z, b.x, b.z) + 0.001, b.y - a.y)
 
 fn flatDist(a, b) math.hypot(a.x, a.z, b.x, b.z)
 

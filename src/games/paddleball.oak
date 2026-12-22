@@ -1,4 +1,4 @@
-// Paddleball (PaddleballGame.cs): a walled court, a point whenever the ball
+// Paddleball: a walled court, a point whenever the ball
 // gets past a team's end line, 2 s goal cooldown, first to 5.
 
 std := import('std')

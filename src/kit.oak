@@ -3,8 +3,7 @@
 // Room state is plain data (numbers, strings, lists, objects) so the server can
 // send it as JSON. Functions and the collision world live in ctx instead.
 //
-// The scoreboard mirrors ActivityScoreboard.cs from the VRChat recreation:
-// lobby -> 3 s countdown -> running -> results, teams balanced on join.
+// Scoreboard flow: lobby -> 3 s countdown -> running -> results, teams balanced on join.
 
 std := import('std')
 math := import('math')

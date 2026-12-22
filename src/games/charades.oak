@@ -1,6 +1,6 @@
-// 3D Charades (CharadesGame.cs): the performer draws in the air while their
-// team guesses out loud, then presses Got it or Skip. 60 s turns (30 s in Team
-// Lightning), two turns per team, the original ten-card deck.
+// 3D Charades: the performer draws in the air while their team guesses out
+// loud, then presses Got it or Skip. 60 s turns (30 s in Team Lightning), two
+// turns per team, a ten-card deck.
 
 std := import('std')
 math := import('math')

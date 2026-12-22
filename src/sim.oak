@@ -1,6 +1,6 @@
 // sim.oak -- the authoritative room simulation. The browser runs it for solo
 // play against bots; the server runs the same code for multiplayer. Player
-// movement is owned by whoever controls the player (as in VRChat); everything
+// movement is owned by whoever controls the player; everything
 // else -- balls, scores, flags, monsters -- is decided here.
 
 std := import('std')
@@ -42,7 +42,7 @@ fn load(id, level) {
 		? -> Vec3(0, 1, 0)
 		_ -> geo.fromList(pre.0)
 	}
-	// some original floors were meshes: stand those spawns on a platform
+	// some floors have no box collider: stand those spawns on a platform
 	if origin.y - world.floorAt(w, origin.x, origin.y + 0.6, origin.z) > 0.8 ->
 		world.addBox(w, [origin.x, origin.y - 0.25, origin.z, 9, 0.25, 9], true)
 	center := average(level.marks.team1, ?)

@@ -1,4 +1,4 @@
-// Epic Quest (QuestGame.cs): co-op rooms full of monsters (3 HP; a touch
+// Epic Quest: co-op rooms full of monsters (3 HP; a touch
 // sends you back to the checkpoint). Clearing a room scores 1 and opens the
 // door to the next one.
 

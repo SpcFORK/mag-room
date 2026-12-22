@@ -30,7 +30,7 @@ fn button(parent, label, onClick) {
 	el
 }
 
-// synthesised cues; the original Rec Room audio is not redistributed
+// synthesised sound cues
 sound := { context: ? }
 Tones := {
 	throw: [220, 0.08, 'triangle']

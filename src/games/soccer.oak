@@ -1,4 +1,4 @@
-// Shield Soccer (ShieldSoccerGame.cs): first to 3, a star pickup makes your
+// Shield Soccer: first to 3, a star pickup makes your
 // team's next goal count double and respawns after 25 s, 2 s goal cooldown.
 
 std := import('std')
